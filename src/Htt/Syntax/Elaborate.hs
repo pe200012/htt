@@ -10,10 +10,11 @@ import           Control.Monad.Trans.State.Strict ( StateT(..), modify, runState
 
 import           Data.Graph                       ( SCC(..), stronglyConnComp )
 import qualified Data.IntMap.Strict               as IntMap
-import           Data.List                        ( find, nub )
+import           Data.List                        ( find, sortBy )
 import           Data.Map.Strict                  ( Map )
 import qualified Data.Map.Strict                  as Map
 import           Data.Maybe                       ( fromMaybe, isJust )
+import           Data.Ord                         ( Down(..), comparing )
 import           Data.Set                         ( Set )
 import qualified Data.Set                         as Set
 import           Data.Text                        ( Text )
@@ -34,13 +35,13 @@ data ElabError
 type Elab a = StateT [ ElabError ] (Either [ ElabError ]) a
 
 reportErr :: ElabError -> Elab ()
-reportErr err = modify (++ [ err ])
+reportErr err = modify (err :)
 
 reportAt :: Span -> Text -> Text -> Elab ()
 reportAt sp msg label = reportErr (ElabError msg [ ( sp, LabelThis, label ) ] [])
 
 fatalErr :: ElabError -> Elab a
-fatalErr err = StateT $ \es -> Left (es ++ [ err ])
+fatalErr err = StateT $ \es -> Left (reverse (err : es))
 
 fatalAt :: Span -> Text -> Text -> Elab a
 fatalAt sp msg label = fatalErr (ElabError msg [ ( sp, LabelThis, label ) ] [])
@@ -50,7 +51,7 @@ finish action = case runStateT action [] of
   Left es         -> Left es
   Right ( a, es )
     | null es -> Right a
-    | otherwise -> Left es
+    | otherwise -> Left (reverse es)
 
 -- Symbol tables -------------------------------------------------------------
 
@@ -190,7 +191,9 @@ elaborateDiag target file = finish $ do
   checkIncreasingRecursion familyMap numbered
   deriveTable <- buildDeriveTable tab
   let atomicAliases
-        = [ ( locVal (adName a), base )
+        = sortBy
+          (comparing (Down . T.length . fst))
+          [ ( locVal (adName a), base )
           | canonical <- stEntityOrder tab
           , Just ed <- [ Map.lookup canonical (stEntityDecls tab) ]
           , a <- edAliases ed
@@ -241,6 +244,7 @@ entityProds target tab canonical = do
       aliases = edAliases ed
   forM_ aliases $ \a -> do
     let L aliasSp aliasName = adName a
+    checkDupTemplates ("alias '" <> aliasName <> "'") (adTemplates a)
     forM_ (adTemplates a) $ \tmpl -> unless (null (stRefs tmpl))
       $ reportErr
       $ ElabError
@@ -301,6 +305,7 @@ familyProds target tab name fd = do
       (fdParamsSpan fd)
       ("derive family '" <> name <> "' must take exactly one parameter")
       ("expected 1 parameter, found " <> T.pack (show arity))
+  foldM_ checkDupParam Map.empty params
   foldM_ checkDupLocal Map.empty (fdWhere fd)
   forM_ (fdWhere fd) $ \lr -> do
     let L lSp lName = lrName lr
@@ -336,6 +341,20 @@ familyProds target tab name fd = do
           ]
   pure ( visibleProds ++ localProds, visibleFamily : hiddenFamilies )
   where
+    checkDupParam seen param = do
+      let L sp pName = pdName param
+      case Map.lookup pName seen of
+        Just prev -> do
+          reportErr
+            $ ElabError
+              ("duplicate parameter '" <> pName <> "' in family '" <> name <> "'")
+              [ ( sp, LabelThis, "duplicate parameter" )
+              , ( prev, LabelWhere, "first declared here" )
+              ]
+              []
+          pure seen
+        Nothing   -> pure (Map.insert pName sp seen)
+
     checkDupLocal seen lr = do
       let L sp lName = lrName lr
       case Map.lookup lName seen of
@@ -437,12 +456,13 @@ elabProd tab ctx target headName arity pd = do
         = Map.fromListWith (flip (++)) [ ( n, [ sp ] ) | FlatVal sp _ _ _ (Just n) <- flat ]
   ( elemsRev, piecesRev, binders )
     <- foldM (assign headName suggestions) ( [], [], Map.empty ) (zip [ 0 :: Int .. ] flat)
-  let elems         = elemsRev
-      defaultPieces = piecesRev
+  let elems         = reverse elemsRev
+      defaultPieces = reverse piecesRev
       template      = case lookupTemplate target (pdTemplates pd) of
         Just t  -> t
         Nothing -> Template defaultPieces
       apps          = flatApps arity flat
+  checkDupTemplates ("production of '" <> headName <> "'") (pdTemplates pd)
   forM_ (pdTemplates pd) $ \tmpl -> checkTemplateRefs suggestions binders tmpl
   pure
     ( CoreProd { cpHead      = headName
@@ -459,15 +479,15 @@ assign :: Name
        -> ( [ RhsElem ], [ TemplatePiece ], Map Name Span )
        -> ( Int, Flat )
        -> Elab ( [ RhsElem ], [ TemplatePiece ], Map Name Span )
-assign headName suggestions ( elems, pieces, binders ) ( idx, item ) = case item of
+assign headName suggestions ( elemsRev, piecesRev, binders ) ( idx, item ) = case item of
   FlatLit _ space txt isWord -> do
     let elemKind
           = if isWord
             then RELitWord txt
             else RELitSym txt
     pure
-      ( elems ++ guardedSpace (not (null elems) && space) ++ [ elemKind ]
-      , pieces ++ guardedPieceSpace (not (null pieces) && space) ++ [ TpLit txt ]
+      ( elemKind : guardedSpace (not (null elemsRev) && space) elemsRev
+      , TpLit txt : guardedPieceSpace (not (null piecesRev) && space) piecesRev
       , binders
       )
   FlatVal sp space kind explicitBinder suggested -> do
@@ -491,16 +511,16 @@ assign headName suggestions ( elems, pieces, binders ) ( idx, item ) = case item
             then Map.insertWith (\_ old -> old) binder binderSp binders
             else binders
     pure
-      ( elems ++ guardedSpace (not (null elems) && space) ++ [ toElem binder kind ]
-      , pieces ++ guardedPieceSpace (not (null pieces) && space) ++ [ TpRef binder ]
+      ( toElem binder kind : guardedSpace (not (null elemsRev) && space) elemsRev
+      , TpRef binder : guardedPieceSpace (not (null piecesRev) && space) piecesRev
       , binders'
       )
   where
-    guardedSpace True  = [ REOptSpace ]
-    guardedSpace False = []
+    guardedSpace True xs  = REOptSpace : xs
+    guardedSpace False xs = xs
 
-    guardedPieceSpace True  = [ TpLit " " ]
-    guardedPieceSpace False = []
+    guardedPieceSpace True xs  = TpLit " " : xs
+    guardedPieceSpace False xs = xs
 
 toElem :: Name -> VKind -> RhsElem
 toElem binder (VNonTerm term)        = RENonTerm binder term
@@ -632,12 +652,12 @@ parseTerm :: Symtab -> Ctx -> Span -> [ RhsTok ] -> Elab Term
 parseTerm tab ctx parentSp toks = case toks of
   [ t ] -> parseAtomTerm t
   (w : o : rest)
-    | RkWord name <- rtKind w, RkSym "(" <- rtKind o, not (null rest)
-    , RkSym ")" <- rtKind (last rest) -> case Map.lookup name (stFamilies tab) of
+    | RkWord name <- rtKind w, RkSym "(" <- rtKind o, Just ( inner, close ) <- unsnocList rest
+    , RkSym ")" <- rtKind close -> case Map.lookup name (stFamilies tab) of
       Nothing -> fatalAt (rtSpan w) ("'" <> name <> "' is not a family") "not a declared family"
       Just fd -> do
-        let callSp = rtSpan w <> rtSpan (last rest)
-        args <- parseArgs tab ctx callSp fd (init rest)
+        let callSp = rtSpan w <> rtSpan close
+        args <- parseArgs tab ctx callSp fd inner
         pure (GCon (locVal (fdName fd)) args)
   _ -> fatalAt (toksSpan toks) "not a grammar term" "expected a grammar term"
   where
@@ -662,7 +682,7 @@ parseTerm tab ctx parentSp toks = case toks of
       _        -> fatalAt (rtSpan t) "not a grammar term" "expected a grammar term"
 
 collectMetas :: [ Atom ] -> [ Name ]
-collectMetas = nub . concatMap go
+collectMetas = dedupOrd . concatMap go
   where
     go (AtomTok t) = metaOf t
     go (AtomApp t _ inner close) = metaOf t ++ concatMap metaOf inner ++ metaOf close
@@ -671,6 +691,42 @@ collectMetas = nub . concatMap go
     metaOf t = case rtKind t of
       RkMeta m -> [ m ]
       _        -> []
+
+    dedupOrd = goDedup Set.empty
+      where
+        goDedup _ []          = []
+        goDedup seen (x : xs)
+          | Set.member x seen = goDedup seen xs
+          | otherwise = x : goDedup (Set.insert x seen) xs
+
+unsnocList :: [ a ] -> Maybe ( [ a ], a )
+unsnocList [] = Nothing
+unsnocList (x : xs) = Just (go x xs)
+  where
+    go cur []       = ( [], cur )
+    go cur (y : ys)
+      = let
+          ( hd, lst ) = go y ys
+        in 
+          ( cur : hd, lst )
+
+checkDupTemplates :: Text -> [ SurfaceTemplate ] -> Elab ()
+checkDupTemplates owner = foldM_ step Map.empty
+  where
+    step seen tmpl = do
+      let tgt = stTarget tmpl
+          sp  = stSpan tmpl
+      case Map.lookup tgt seen of
+        Just prev -> do
+          reportErr
+            $ ElabError
+              ("duplicate template for target '" <> tgt <> "' in " <> owner)
+              [ ( sp, LabelThis, "duplicate '" <> tgt <> "' template" )
+              , ( prev, LabelWhere, "first '" <> tgt <> "' template here" )
+              ]
+              []
+          pure seen
+        Nothing   -> pure (Map.insert tgt sp seen)
 
 -- Static checks -------------------------------------------------------------
 

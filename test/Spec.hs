@@ -136,6 +136,7 @@ tests
     , ( "diagnose renders target errors", testDiagnoseTarget )
     , ( "diagnose renders .syntax errors", testDiagnoseSyntax )
     , ( "diagnose locates elaboration errors with multi-markers", testDiagnoseElaboration )
+    , ( "CLI --help, --version and CRLF spans", testCliFlagsAndCrlf )
     ]
 
 -- A. Lexing and surface syntax ---------------------------------------------
@@ -823,3 +824,38 @@ testDiagnoseElaboration = do
     [ ( "ref span", "rules.syntax@3:12-3:17" )
     , ( "alias label", "declared as an atomic alias here" )
     ]
+  checkDiag
+    "duplicate family parameter"
+    "grammar pair(X, X) ::= | x@X\n"
+    [ ( "param span", "rules.syntax@1:17-1:18" )
+    , ( "dup label", "duplicate parameter" )
+    , ( "first label", "first declared here" )
+    ]
+  checkDiag
+    "duplicate alias template target"
+    "expr {{ tex e }} {{ tex f }}\n"
+    [ ( "dup span", "rules.syntax@1:18-1:29" )
+    , ( "dup label", "duplicate 'tex' template" )
+    , ( "first label", "first 'tex' template here" )
+    ]
+  checkDiag
+    "duplicate production template target"
+    "expr {{ tex e }} ::=\n  | expr + expr {{ tex a }} {{ tex b }}\n"
+    [ ( "dup span", "rules.syntax@2:29-2:40" )
+    , ( "dup label", "duplicate 'tex' template" )
+    , ( "first label", "first 'tex' template here" )
+    ]
+
+testCliFlagsAndCrlf :: IO ()
+testCliFlagsAndCrlf = do
+  helpCode <- runCLI [ "--help" ]
+  assertEq "--help exits 0" ExitSuccess helpCode
+  verCode <- runCLI [ "--version" ]
+  assertEq "--version exits 0" ExitSuccess verCode
+  grammar <- compile "tex" "expr {{ tex e }}\n"
+  let crlfInput = "ok [[ expr ]]\r\nbad [[ nope ]]\r\n"
+  case processText grammar crlfInput of
+    Right _          -> throwIO (userError "expected CRLF error")
+    Left diagnostics -> do
+      let rendered = renderDiagnostic (toDiagnose "win.mng" crlfInput diagnostics)
+      assertTrue "CRLF target span" (T.isInfixOf "win.mng@2:5-2:15" rendered)

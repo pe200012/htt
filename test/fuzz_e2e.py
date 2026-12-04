@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Black-box adversarial + procedural fuzz test suite for `htt-exe`.
+Black-box adversarial + procedural fuzz test suite for `htt`.
 Run from repository root: python3 test/fuzz_e2e.py
 """
 
@@ -22,7 +22,7 @@ def resolve_htt_exe() -> str:
     if env_bin:
         return env_bin
     p = subprocess.run(
-        ["stack", "exec", "--", "which", "htt-exe"],
+        ["stack", "exec", "--", "which", "htt"],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,

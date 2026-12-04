@@ -26,11 +26,9 @@ import           Data.Char                        ( isDigit )
 import           Data.Foldable                    ( toList )
 import           Data.IntMap.Strict               ( IntMap )
 import qualified Data.IntMap.Strict               as IntMap
-import           Data.List                        ( sortBy )
 import           Data.Map.Strict                  ( Map )
 import qualified Data.Map.Strict                  as Map
 import           Data.Maybe                       ( fromMaybe )
-import           Data.Ord                         ( Down(..), comparing )
 import           Data.Set                         ( Set )
 import qualified Data.Set                         as Set
 import           Data.Text                        ( Text )
@@ -121,9 +119,25 @@ data Edge
   | EdgeComplete !NodeId Name !NodeId
   deriving ( Eq, Ord, Show )
 
+-- | Pre-indexed suffixes of the UTF-8 input text.  'T.tails' shares the
+-- underlying buffer in O(n) total time, turning every position lookup into
+-- O(log n) instead of repeated O(pos) UTF-8 scanning.
+data InputView = InputView { ivLen :: !Int, ivSuffixes :: IntMap Text }
+
+mkInputView :: Text -> InputView
+mkInputView txt
+  = let
+      pairs = zip [ 0 :: Int .. ] (T.tails txt)
+      len   = max 0 (length pairs - 1)
+    in 
+      InputView len (IntMap.fromAscList pairs)
+
+dropFrom :: InputView -> Int -> Text
+dropFrom iv pos = IntMap.findWithDefault "" pos (ivSuffixes iv)
+
 data St
   = St { stGrammar  :: CoreGrammar
-       , stInput    :: Text
+       , stInput    :: InputView
        , stNext     :: !Int
        , stNextNode :: !Int
        , stKeyToId  :: Map ItemKey NodeId
@@ -163,7 +177,7 @@ addItem edge rawItem = do
       Nothing  -> do
         let nid     = stNextNode st
             pos     = itPos item
-            chart'  = IntMap.insertWith (++) pos [ nid ] (stChart st)
+            chart'  = IntMap.alter (Just . maybe [ nid ] (nid :)) pos (stChart st)
             nodes'  = IntMap.insert nid item (stNodes st)
             keys'   = Map.insert key nid (stKeyToId st)
             packed' = IntMap.insert nid (Set.singleton edge) (stPacked st)
@@ -244,13 +258,9 @@ prodOf grammar item
     (IntMap.lookup (itProd item) (cgProds grammar))
 
 nextElem :: CoreGrammar -> Item -> Maybe RhsElem
-nextElem grammar item
-  = let
-      rhs = cpRhs (prodOf grammar item)
-    in 
-      if itDot item < length rhs
-        then Just (rhs !! itDot item)
-        else Nothing
+nextElem grammar item = case drop (itDot item) (cpRhs (prodOf grammar item)) of
+  (e : _) -> Just e
+  []      -> Nothing
 
 -- | Drop bindings that are irrelevant to this item.  Variable identities are
 -- preserved: items from different parents must still be able to unify.
@@ -306,17 +316,15 @@ itemKey item
             , ikConstrs = IntMap.mapKeys rename (itConstrs item)
             }
   where
-    roots        = concatMap varsOf (IntMap.elems (itVars item))
+    roots      = concatMap varsOf (IntMap.elems (itVars item))
 
-    order        = reachableVars (itSubst item) roots
+    order      = reachableVars (itSubst item) roots
 
-    renaming     = IntMap.fromList (zip order [ 0 .. ])
+    renaming   = IntMap.fromList (zip order [ 0 .. ])
 
     rename var = IntMap.findWithDefault var var renaming
 
-    rewrite expr = case expr of
-      GVar var           -> GVar (rename var)
-      GCon headName args -> GCon headName (map rewrite args)
+    rewrite    = fmap rename
 
 varsOf :: GExpr -> [ MetaId ]
 varsOf = toList
@@ -338,9 +346,10 @@ reachableVars subst = go Set.empty
 parseEntry :: CoreGrammar -> Text -> TopEntry -> OutSet
 parseEntry grammar input entry
   = let
+      inputLen     = ivLen inputView
       initialState
         = St { stGrammar  = grammar
-             , stInput    = input
+             , stInput    = inputView
              , stNext     = 0
              , stNextNode = 0
              , stKeyToId  = Map.empty
@@ -351,10 +360,10 @@ parseEntry grammar input entry
              , stCur      = 0
              }
       afterSetup   = execState (setup entry) initialState
-      final        = runToEnd (T.length input) afterSetup
+      final        = runToEnd inputLen afterSetup
       rootIds
         = [ nid
-          | nid <- IntMap.findWithDefault [] (T.length input) (stChart final)
+          | nid <- IntMap.findWithDefault [] inputLen (stChart final)
           , Just item <- [ IntMap.lookup nid (stNodes final) ]
           , itStart item == 0
           , isComplete grammar item
@@ -364,6 +373,8 @@ parseEntry grammar input entry
     in 
       evalState (evalRoots forest rootIds) emptyEvalState
   where
+    inputView = mkInputView input
+
     entryName (TopEntity name) = name
     entryName (TopFamily name) = name
 
@@ -457,8 +468,7 @@ parseEntry grammar input entry
       | otherwise = case nextElem (stGrammar st) item of
         Nothing -> st
         Just REOptSpace -> let
-            inputText     = stInput st
-            ( spaces, _ ) = T.span isDesignSpace (T.drop (itPos item) inputText)
+            ( spaces, _ ) = T.span isDesignSpace (dropFrom (stInput st) (itPos item))
           in 
             runOn
               st
@@ -522,27 +532,26 @@ parseEntry grammar input entry
       grammar' <- gets stGrammar
       case nextElem grammar' parent of
         Just (RENonTerm binder term) -> do
-          freshChild <- freshenItem child
-          let parentProd = prodOf grammar' parent
-              childProd = prodOf grammar' freshChild
-              childHead = cpHead childProd
-              endPos = itPos freshChild
-              advancedDot = itDot parent + 1
-              advancedComplete = advancedDot >= length (cpRhs parentProd)
-              slot = resolve (itSubst parent) (buildTerm (itVars parent) term)
+          let parentProd    = prodOf grammar' parent
+              childHead     = cpHead (prodOf grammar' child)
+              slot          = resolve (itSubst parent) (buildTerm (itVars parent) term)
               selfCandidate = case slot of
                 GVar _ -> Set.member (cpHead parentProd) nullableNames
                   && cpHead parentProd == childHead
                 _      -> False
-              headMatches = case slot of
+              headMatches   = case slot of
                 GCon slotHead _ -> slotHead == childHead
                 GVar _          -> not selfCandidate
-              sameStart = itStart parent == itStart freshChild
-              zeroChild = itStart freshChild == itPos freshChild
-              zeroHead = zeroChild && cpHead parentProd == childHead
           when headMatches $ do
-            let childValue = itemValueTerm grammar' freshChild
-                table      = cgDeriveTable grammar'
+            freshChild <- freshenItem child
+            let endPos = itPos freshChild
+                advancedDot = itDot parent + 1
+                advancedComplete = advancedDot >= length (cpRhs parentProd)
+                sameStart = itStart parent == itStart freshChild
+                zeroChild = itStart freshChild == itPos freshChild
+                zeroHead = zeroChild && cpHead parentProd == childHead
+                childValue = itemValueTerm grammar' freshChild
+                table = cgDeriveTable grammar'
                 result
                   = mergeContext
                     table
@@ -572,17 +581,18 @@ parseEntry grammar input entry
       = foldl' (\st' ( nodeId, item ) -> runOn st' (scanOne pos nodeId item)) st (itemsAt st pos)
 
     scanOne pos nodeId item = case nextElem grammar item of
-      Just (RELitWord word) -> case matchWord input pos word of
+      Just (RELitWord word) -> case matchWord inputView pos word of
         Nothing  -> pure ()
         Just end -> addItem (EdgeScan nodeId Nothing) item { itDot = itDot item + 1, itPos = end }
-      Just (RELitSym sym) -> case matchSymbol input pos sym of
+      Just (RELitSym sym) -> case matchSymbol inputView pos sym of
         Nothing  -> pure ()
         Just end -> addItem (EdgeScan nodeId Nothing) item { itDot = itDot item + 1, itPos = end }
-      Just (REMetavar binder aliasName base) -> case scanMetavar grammar input pos aliasName base of
-        Nothing -> pure ()
-        Just ( end, rendered ) -> addItem
-          (EdgeScan nodeId (Just ( binder, rendered )))
-          item { itDot = itDot item + 1, itPos = end }
+      Just (REMetavar binder aliasName base)
+        -> case scanMetavar grammar inputView pos aliasName base of
+          Nothing -> pure ()
+          Just ( end, rendered ) -> addItem
+            (EdgeScan nodeId (Just ( binder, rendered )))
+            item { itDot = itDot item + 1, itPos = end }
       _ -> pure ()
 
 isDesignSpace :: Char -> Bool
@@ -728,47 +738,45 @@ renderTemplate (Template pieces) values = foldl' step (OutOne "") pieces
 
 -- Terminal matching ---------------------------------------------------------
 
-charAt :: Text -> Int -> Maybe Char
-charAt text index
-  | index < 0 || index >= T.length text = Nothing
-  | otherwise = Just (T.index text index)
+charAt :: InputView -> Int -> Maybe Char
+charAt iv index = fst <$> T.uncons (dropFrom iv index)
 
-matchWord :: Text -> Int -> Text -> Maybe Int
-matchWord input pos word
-  | not (T.isPrefixOf word (T.drop pos input)) = Nothing
+matchWord :: InputView -> Int -> Text -> Maybe Int
+matchWord iv pos word
+  | not (T.isPrefixOf word (dropFrom iv pos)) = Nothing
   | not boundaryBefore = Nothing
   | not boundaryAfter = Nothing
   | otherwise = Just (pos + T.length word)
   where
-    boundaryBefore = case charAt input (pos - 1) of
+    boundaryBefore = case charAt iv (pos - 1) of
       Nothing -> True
       Just c  -> not (isIdentCont c)
 
-    boundaryAfter  = case charAt input (pos + T.length word) of
+    boundaryAfter  = case charAt iv (pos + T.length word) of
       Nothing -> True
       Just c  -> not (isIdentCont c)
 
-matchSymbol :: Text -> Int -> Text -> Maybe Int
-matchSymbol input pos sym
-  | T.isPrefixOf sym (T.drop pos input) = Just (pos + T.length sym)
+matchSymbol :: InputView -> Int -> Text -> Maybe Int
+matchSymbol iv pos sym
+  | T.isPrefixOf sym (dropFrom iv pos) = Just (pos + T.length sym)
   | otherwise = Nothing
 
 -- | Match an atomic metavariable occurrence, including its automatically
 -- recognized suffix.
-scanMetavar :: CoreGrammar -> Text -> Int -> Name -> Text -> Maybe ( Int, Text )
-scanMetavar grammar input pos aliasName base
-  | maybe False isIdentCont (charAt input (pos - 1)) = Nothing
-  | not (T.isPrefixOf aliasName (T.drop pos input)) = Nothing
+scanMetavar :: CoreGrammar -> InputView -> Int -> Name -> Text -> Maybe ( Int, Text )
+scanMetavar grammar iv pos aliasName base
+  | maybe False isIdentCont (charAt iv (pos - 1)) = Nothing
+  | not (T.isPrefixOf aliasName (dropFrom iv pos)) = Nothing
   | otherwise = do
-    ( suffixLength, suffixText ) <- parseSuffix grammar (T.drop (pos + T.length aliasName) input)
+    ( suffixLength, suffixText ) <- parseSuffix grammar (dropFrom iv (pos + T.length aliasName))
     let end      = pos + T.length aliasName + suffixLength
-        fullWord = T.take (end - pos) (T.drop pos input)
+        fullWord = T.take (end - pos) (dropFrom iv pos)
         explicit = Set.member fullWord (cgDeclaredNames grammar)
     if (not (T.null suffixText) && explicit) || not (boundaryAfter end)
       then Nothing
       else Just ( end, base <> suffixText )
   where
-    boundaryAfter end = case charAt input end of
+    boundaryAfter end = case charAt iv end of
       Nothing -> True
       Just c  -> not (isIdentCont c)
 
@@ -802,10 +810,8 @@ parseSubscript grammar text
     in 
       if not (T.null digits)
         then Just ( T.length digits, digits )
-        else firstJust [ tryAlias aliasName base | ( aliasName, base ) <- sortedAliases ]
+        else firstJust [ tryAlias aliasName base | ( aliasName, base ) <- cgAtomicAliases grammar ]
   where
-    sortedAliases           = sortBy (comparing (Down . T.length . fst)) (cgAtomicAliases grammar)
-
     tryAlias aliasName base
       | not (T.isPrefixOf aliasName text) = Nothing
       | otherwise

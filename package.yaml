@@ -10,7 +10,7 @@ extra-source-files:
 - README.md
 - CHANGELOG.md
 
-description:         Please see the README on GitHub at <https://github.com/pe200012/htt#readme>
+description:         Lightweight Ott-like syntax parser and template replacement filter
 
 dependencies:
 - base >= 4.7 && < 5
@@ -36,7 +36,7 @@ library:
   source-dirs: src
 
 executables:
-  htt-exe:
+  htt:
     main:                Main.hs
     source-dirs:         app
     ghc-options:

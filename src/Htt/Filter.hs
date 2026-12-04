@@ -26,6 +26,7 @@ import           Data.Maybe                ( fromMaybe )
 import           Data.Text                 ( Text )
 import qualified Data.Text                 as T
 import qualified Data.Text.IO              as TIO
+import           Data.Version              ( showVersion )
 
 import qualified Error.Diagnose            as Diag
 
@@ -37,6 +38,8 @@ import           Htt.Syntax.Elaborate      ( ElabError(..)
                                            , elaborateDiag
                                            )
 import           Htt.Syntax.Parser         ( parseSyntax, parseSyntaxDiag )
+
+import           Paths_htt                 ( version )
 
 import           Prettyprinter             ( defaultLayoutOptions, layoutPretty )
 import           Prettyprinter.Render.Text ( renderStrict )
@@ -123,24 +126,20 @@ spanToPosition lineStarts path (Span s e)
 scanChunks :: Text -> ( [ Chunk ], [ Diagnostic ] )
 scanChunks input = go (T.unpack input) 1 1 [] []
   where
-    go [] _ _ rawAcc chunks = ( finishRaw rawAcc chunks, [] )
-    go ('[' : rest) line col rawAcc chunks = case parseOpener ('[' : rest) of
+    go [] _ _ rawAcc chunksRev = ( reverse (flushRaw rawAcc chunksRev), [] )
+    go ('[' : rest) line col rawAcc chunksRev = case parseOpener ('[' : rest) of
       Just ( equals, afterOpener ) -> let
           close = ']' : replicate equals '=' ++ "]"
         in 
           case findClose close afterOpener of
             Just ( content, afterClose ) -> let
-                contentText     = T.pack content
-                ( line', col' )
-                  = advanceMany
-                    (T.unpack (T.pack ('[' : replicate equals '=' ++ "[" ++ content ++ close)))
-                    ( line, col )
-                chunks'
-                  = chunks
-                  ++ flushRaw rawAcc
-                  ++ [ Region line col line' col' (T.strip contentText) ]
+                regionText      = '[' : replicate equals '=' ++ "[" ++ content ++ close
+                ( line', col' ) = advanceMany regionText ( line, col )
+                chunksRev'
+                  = Region line col line' col' (T.strip (T.pack content))
+                  : flushRaw rawAcc chunksRev
               in 
-                go afterClose line' col' [] chunks'
+                go afterClose line' col' [] chunksRev'
             Nothing -> let
                 restText   = T.pack ('[' : rest)
                 diagnostic
@@ -153,20 +152,17 @@ scanChunks input = go (T.unpack input) 1 1 [] []
                                , dgCandidates = []
                                }
               in 
-                ( chunks ++ flushRaw rawAcc ++ [ Raw (T.pack ('[' : rest)) ], [ diagnostic ] )
+                ( reverse (Raw restText : flushRaw rawAcc chunksRev), [ diagnostic ] )
       Nothing -> let
           ( line', col' ) = advance '[' ( line, col )
         in 
-          go rest line' col' ('[' : rawAcc) chunks
-    go (c : rest) line col rawAcc chunks = go rest line' col' (c : rawAcc) chunks
+          go rest line' col' ('[' : rawAcc) chunksRev
+    go (c : rest) line col rawAcc chunksRev = go rest line' col' (c : rawAcc) chunksRev
       where
         ( line', col' ) = advance c ( line, col )
 
-    flushRaw []       = []
-    flushRaw revChars = [ Raw (T.pack (reverse revChars)) ]
-
-    finishRaw [] chunks       = chunks
-    finishRaw revChars chunks = chunks ++ flushRaw revChars
+    flushRaw [] chunksRev       = chunksRev
+    flushRaw revChars chunksRev = Raw (T.pack (reverse revChars)) : chunksRev
 
 parseOpener :: String -> Maybe ( Int, String )
 parseOpener ('[' : rest)
@@ -187,11 +183,12 @@ findClose close = go []
       | otherwise = go (c : acc) cs
 
 advance :: Char -> ( Int, Int ) -> ( Int, Int )
+advance '\r' pos         = pos
 advance '\n' ( line, _ ) = ( line + 1, 1 )
 advance _ ( line, col )  = ( line, col + 1 )
 
 advanceMany :: String -> ( Int, Int ) -> ( Int, Int )
-advanceMany chars start = foldl (flip advance) start chars
+advanceMany chars start = foldl' (flip advance) start chars
 
 -- | Replace every region with its rendering.  All errors are collected; when
 -- the list is non-empty no output is produced.
@@ -298,6 +295,14 @@ data Options
             , optTarget :: Target
             }
 
+data Command = CmdHelp | CmdVersion | CmdRun Options
+
+parseCommand :: [ String ] -> Either Text Command
+parseCommand args
+  | any (`elem` [ "-h", "--help" ]) args = Right CmdHelp
+  | any (`elem` [ "-V", "--version" ]) args = Right CmdVersion
+  | otherwise = CmdRun <$> parseOptions args
+
 parseOptions :: [ String ] -> Either Text Options
 parseOptions args = do
   ( positional, flags ) <- go args ( [], [] )
@@ -332,13 +337,33 @@ parseOptions args = do
 usage :: Text
 usage = "usage: htt <rules.syntax> [input] [-o output] [-t target]"
 
+helpText :: Text
+helpText
+  = T.unlines
+    [ usage
+    , ""
+    , "Replace [[...]] / [=[...]=] regions in an input document according to a .syntax grammar."
+    , ""
+    , "Options:"
+    , "  -o <file>     Write rendered output to <file> instead of stdout"
+    , "  -t <target>   Rendering target name (default: tex)"
+    , "  -h, --help    Show this help message"
+    , "  -V, --version Show version"
+    ]
+
 runCLI :: [ String ] -> IO ExitCode
-runCLI args = case parseOptions args of
-  Left err      -> do
+runCLI args = case parseCommand args of
+  Left err -> do
     hPutStrLn stderr (T.unpack err)
     hPutStrLn stderr (T.unpack usage)
     pure (ExitFailure 1)
-  Right options -> do
+  Right CmdHelp -> do
+    TIO.putStr helpText
+    pure ExitSuccess
+  Right CmdVersion -> do
+    putStrLn ("htt " ++ showVersion version)
+    pure ExitSuccess
+  Right (CmdRun options) -> do
     rulesResult <- readFileText (optRules options)
     case rulesResult of
       Left err          -> failWith (T.pack err)
