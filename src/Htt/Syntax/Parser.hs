@@ -122,14 +122,15 @@ stripComments src = T.pack . fst <$> go ( 1, 1 ) '\n' (T.unpack src)
 
 parseSyntax :: Text -> Either Text SurfaceFile
 parseSyntax src = do
-  cleaned <- either (const (Left "unclosed block comment")) Right (stripComments src)
+  let norm = T.replace "\r\n" "\n" src
+  cleaned <- either (const (Left "unclosed block comment")) Right (stripComments norm)
   case runParser (pFile <* eof) "<syntax>" cleaned of
     Left bundle -> Left (T.pack (errorBundlePretty bundle))
     Right file  -> Right file
 
 -- | Parse a rules file and return a ready-to-print diagnostic on failure.
 parseSyntaxDiag :: FilePath -> Text -> Either (Diag.Diagnostic Text) SurfaceFile
-parseSyntaxDiag path src = case stripComments src of
+parseSyntaxDiag path src = case stripComments norm of
   Left ( line, col ) -> Left
     $ Diag.addFile
       (Diag.addReport
@@ -152,9 +153,14 @@ parseSyntaxDiag path src = case stripComments src of
         diagnosticSource
     Right file  -> Right file
   where
-    diagnosticSource = T.unpack (T.replace "\r\n" "\n" src)
+    norm = T.replace "\r\n" "\n" src
 
--- Whitespace helpers --------------------------------------------------------
+    diagnosticSource = T.unpack norm
+
+-- Whitespace & location helpers ---------------------------------------------
+
+located :: P a -> P (Located a)
+located p = (\s a e -> L (Span s e) a) <$> getOffset <*> p <*> getOffset
 
 isHorizontal :: Char -> Bool
 isHorizontal c = c == ' ' || c == '\t' || c == '\r'
@@ -193,11 +199,13 @@ pTopDecl = do
 
 pFamilyDecl :: P FamilyDecl
 pFamilyDecl = do
+  start <- getOffset
   kind <- (FamilyGrammar <$ try (kw "grammar")) <|> (FamilyDerive <$ try (kw "derive"))
   hspace
-  name <- pIdent
+  name <- located pIdent
   hspace
-  params <- pParamList
+  L paramsSpan params <- located pParamList
+  headerEnd <- getOffset
   hspace
   _ <- string "::="
   hspace
@@ -206,12 +214,14 @@ pFamilyDecl = do
   lineDers <- pOptionalDeriving
   let ders = inlineDers ++ lineDers
   pure
-    FamilyDecl { fdKind     = kind
-               , fdName     = name
-               , fdParams   = params
-               , fdProds    = prods
-               , fdWhere    = wds
-               , fdDeriving = ders
+    FamilyDecl { fdSpan       = Span start headerEnd
+               , fdKind       = kind
+               , fdName       = name
+               , fdParamsSpan = paramsSpan
+               , fdParams     = params
+               , fdProds      = prods
+               , fdWhere      = wds
+               , fdDeriving   = ders
                }
 
 pParamList :: P [ ParamDecl ]
@@ -225,8 +235,8 @@ pParamList = do
 
 pParam :: P ParamDecl
 pParam = do
-  name <- pIdent
-  caps <- many (try (hspace *> kw "derives" *> hspace *> pIdent))
+  name <- located pIdent
+  caps <- many (try (hspace *> kw "derives" *> hspace *> located pIdent))
   pure (ParamDecl name caps)
 
 -- Entities ------------------------------------------------------------------
@@ -234,6 +244,7 @@ pParam = do
 pEntityDecl :: P EntityDecl
 pEntityDecl = do
   aliases <- pAliasList
+  let headerSpan = foldMap (locSpan . adName) aliases
   hspace
   hasBody <- option False (True <$ try (string "::="))
   if hasBody
@@ -241,7 +252,7 @@ pEntityDecl = do
       hspace
       ( prods, inlineDers ) <- pProdsAfterColonEq (const True)
       lineDers <- pOptionalDeriving
-      pure (EntityDecl aliases prods (inlineDers ++ lineDers))
+      pure (EntityDecl headerSpan aliases prods (inlineDers ++ lineDers))
     else do
       when (all (null . adTemplates) aliases)
         $ fail "entity declaration without '::=' must have a template annotation"
@@ -249,7 +260,7 @@ pEntityDecl = do
       hspace
       eol
       lineDers <- pOptionalDeriving
-      pure (EntityDecl aliases [] (inlineDers ++ lineDers))
+      pure (EntityDecl headerSpan aliases [] (inlineDers ++ lineDers))
 
 pAliasList :: P [ AliasDecl ]
 pAliasList = do
@@ -259,7 +270,7 @@ pAliasList = do
 
 pAlias :: P AliasDecl
 pAlias = do
-  name <- pIdent
+  name <- located pIdent
   templates <- many (try (hspace *> pTemplate))
   pure (AliasDecl name templates)
 
@@ -311,15 +322,22 @@ pProdLine allowed = do
 
 pProdRest :: P ProdDecl
 pProdRest = do
+  start <- getOffset
   toks <- many pRhsTok
   hspace
   templates <- many (try (pTemplate <* hspace))
-  pure (ProdDecl toks templates)
+  let sp = case foldMap rtSpan toks <> foldMap stSpan templates of
+        NoSpan -> Span start start
+        box    -> box
+  pure (ProdDecl sp toks templates)
 
 pRhsTok :: P RhsTok
 pRhsTok = try $ do
   hadSpace <- option False (True <$ some (satisfy isHorizontal))
-  RhsTok hadSpace <$> pRhsAtom
+  start <- getOffset
+  kind <- pRhsAtom
+  end <- getOffset
+  pure (RhsTok (Span start end) hadSpace kind)
 
 pRhsAtom :: P RhsTokKind
 pRhsAtom = (RkQuoted <$> pQuoted) <|> try pMeta <|> try pRhsWord <|> pSymbol
@@ -414,7 +432,7 @@ pLocalRule minCol = do
   if col > minCol
     then pure ()
     else fail "local rule must be indented more than 'where'"
-  name <- pIdent
+  name <- located pIdent
   hspace
   _ <- string "::="
   hspace
@@ -445,59 +463,87 @@ pDerivingGroup = do
 
 pDeriveCond :: P DeriveCond
 pDeriveCond = do
-  cap <- pIdent
+  start <- getOffset
+  cap <- located pIdent
   prems <- option [] $ try $ do
     hspace
     kw "if"
     hspace
     sepBy1 pPremise (hspace *> kw "and" *> hspace)
-  pure (DeriveCond cap prems)
+  end <- getOffset
+  pure (DeriveCond (Span start end) cap prems)
 
-pPremise :: P ( Name, Name )
+pPremise :: P ( Located Name, Located Name )
 pPremise = do
-  param <- pIdent
+  param <- located pIdent
   hspace
   kw "derives"
   hspace
-  cap <- pIdent
+  cap <- located pIdent
   pure ( param, cap )
 
 -- Templates -----------------------------------------------------------------
 
-pTemplate :: P ( Target, Template )
+pTemplate :: P SurfaceTemplate
 pTemplate = do
+  start <- getOffset
   _ <- string "{{"
+  bodyStart <- getOffset
   body <- T.pack <$> manyTill anySingle (try (string "}}"))
-  case parseTemplate body of
+  end <- getOffset
+  case parseTemplateAt (Span start end) bodyStart body of
     Left err   -> fail (T.unpack err)
     Right tmpl -> pure tmpl
 
 -- | Split a raw template body into @(target, template)@.
 parseTemplate :: Text -> Either Text ( Target, Template )
 parseTemplate raw = do
-  let body = T.strip raw
-      ( target, rest ) = T.break isSpace body
+  st <- parseTemplateAt NoSpan 0 raw
+  pure ( stTarget st, stBody st )
+
+parseTemplateAt :: Span -> Int -> Text -> Either Text SurfaceTemplate
+parseTemplateAt sp bodyStart raw = do
+  let ( leadWs, rest0 ) = T.span isSpace raw
+      off0 = bodyStart + T.length leadWs
+      ( target, rest1 ) = T.break isSpace rest0
+      off1 = off0 + T.length target
+      ( midWs, rest2 ) = T.span isSpace rest1
+      off2 = off1 + T.length midWs
+      content = T.dropWhileEnd isSpace rest2
   if T.null target
     then Left "template requires a target name"
-    else Right ( target, Template (templatePieces (T.strip rest)) )
+    else let
+        ( pieces, refs ) = templatePiecesAt off2 content
+      in 
+        Right
+          SurfaceTemplate
+          { stSpan = sp, stTarget = target, stBody = Template pieces, stRefs = refs }
 
-templatePieces :: Text -> [ TemplatePiece ]
-templatePieces t
-  | T.null t = []
+templatePiecesAt :: Int -> Text -> ( [ TemplatePiece ], [ Located Name ] )
+templatePiecesAt off t
+  | T.null t = ( [], [] )
   | otherwise
     = let
         ( pre, suffix ) = T.breakOn "[[" t
+        preLen          = T.length pre
+        refOff          = off + preLen
       in 
-        lit pre
-        ++ if T.null suffix
-          then []
+        if T.null suffix
+          then ( lit pre, [] )
           else let
               afterOpen      = T.drop 2 suffix
               ( name, rest ) = T.span isIdentCont afterOpen
             in 
               if isTemplateName name && T.isPrefixOf "]]" rest
-                then TpRef name : templatePieces (T.drop 2 rest)
-                else TpLit "[[" : templatePieces afterOpen
+                then let
+                    refEnd = refOff + 4 + T.length name
+                    ( moreP, moreRef ) = templatePiecesAt refEnd (T.drop 2 rest)
+                  in 
+                    ( lit pre ++ TpRef name : moreP, L (Span refOff refEnd) name : moreRef )
+                else let
+                    ( moreP, moreRef ) = templatePiecesAt (refOff + 2) afterOpen
+                  in 
+                    ( lit pre ++ TpLit "[[" : moreP, moreRef )
   where
     lit x = [ TpLit x | not (T.null x) ]
 

@@ -135,6 +135,7 @@ tests
     , ( "zero-width cycles terminate with non-empty templates", testZeroWidthCycles )
     , ( "diagnose renders target errors", testDiagnoseTarget )
     , ( "diagnose renders .syntax errors", testDiagnoseSyntax )
+    , ( "diagnose locates elaboration errors with multi-markers", testDiagnoseElaboration )
     ]
 
 -- A. Lexing and surface syntax ---------------------------------------------
@@ -780,6 +781,45 @@ testDiagnoseSyntax = do
       (T.isInfixOf "rules.syntax@1:1-1:3" (renderDiagnostic diagnostic))
   case compileRulesDiag "rules.syntax" "tex" "a {{ tex A }}\na {{ tex B }}\n" of
     Right _         -> throwIO (userError "expected an elaboration diagnostic")
-    Left diagnostic -> assertTrue
-      "elaboration diagnostic"
-      (T.isInfixOf "duplicate alias 'a'" (renderDiagnostic diagnostic))
+    Left diagnostic -> do
+      let rendered = renderDiagnostic diagnostic
+      assertTrue "elaboration diagnostic" (T.isInfixOf "duplicate alias 'a'" rendered)
+      assertTrue "duplicate alias primary span" (T.isInfixOf "rules.syntax@2:1-2:2" rendered)
+      assertTrue "duplicate alias secondary label" (T.isInfixOf "first declared here" rendered)
+
+testDiagnoseElaboration :: IO ()
+testDiagnoseElaboration = do
+  let checkDiag label src checks = case compileRulesDiag "rules.syntax" "tex" src of
+        Right _         -> throwIO (userError (label ++ ": expected elaboration diagnostic"))
+        Left diagnostic -> do
+          let rendered = renderDiagnostic diagnostic
+          mapM_ (\( name, needle )
+                 -> assertTrue (label ++ " / " ++ name) (T.isInfixOf needle rendered)) checks
+  checkDiag
+    "ambiguous template ref"
+    "expr {{ tex e }} ::=\n  | expr + expr {{ tex [[expr]] + 1 }}\n"
+    [ ( "ref span", "rules.syntax@2:24-2:32" )
+    , ( "primary label", "ambiguous reference" )
+    , ( "occurrence marker", "occurrence here" )
+    ]
+  checkDiag
+    "arity mismatch"
+    "grammar pair(X, Y) ::=\n  | ( x@X , y@Y )\nexpr ::= | pair(expr)\n"
+    [ ( "call span", "rules.syntax@3:12-3:22" )
+    , ( "call label", "expected 2 argument(s), found 1" )
+    , ( "decl label", "family declared here" )
+    ]
+  checkDiag
+    "increasing recursion"
+    "grammar list(X) ::= | \"l\"\ngrammar w(X) ::=\n  | w(list(X))\n"
+    [ ( "call span", "rules.syntax@3:5-3:15" ), ( "label", "recursive argument grows here" ) ]
+  checkDiag
+    "duplicate deriving"
+    "derive eq(X) ::= | x@X\nexpr {{ tex e }} deriving (eq, eq)\n"
+    [ ( "dup span", "rules.syntax@2:32-2:34" ), ( "first label", "first derived here" ) ]
+  checkDiag
+    "crlf + block comment + atomic alias ref"
+    "{- block\r\n   comment -}\r\na {{ tex   [[x]]  }}\r\n"
+    [ ( "ref span", "rules.syntax@3:12-3:17" )
+    , ( "alias label", "declared as an atomic alias here" )
+    ]

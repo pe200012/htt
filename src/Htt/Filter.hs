@@ -1,3 +1,4 @@
+{-# LANGUAGE BangPatterns #-}
 {-# LANGUAGE OverloadedStrings #-}
 
 -- | Target-file scanning, top-level entry selection, strict error
@@ -18,6 +19,8 @@ module Htt.Filter
 import           Control.Exception         ( IOException, try )
 
 import           Data.Either               ( lefts, rights )
+import           Data.IntMap.Strict        ( IntMap )
+import qualified Data.IntMap.Strict        as IntMap
 import           Data.List                 ( isPrefixOf )
 import           Data.Maybe                ( fromMaybe )
 import           Data.Text                 ( Text )
@@ -28,7 +31,11 @@ import qualified Error.Diagnose            as Diag
 
 import           Htt.Engine.Earley         ( OutSet(..), parseEntry )
 import           Htt.Syntax.AST
-import           Htt.Syntax.Elaborate      ( elaborate )
+import           Htt.Syntax.Elaborate      ( ElabError(..)
+                                           , ElabLabelKind(..)
+                                           , elaborate
+                                           , elaborateDiag
+                                           )
 import           Htt.Syntax.Parser         ( parseSyntax, parseSyntaxDiag )
 
 import           Prettyprinter             ( defaultLayoutOptions, layoutPretty )
@@ -63,13 +70,54 @@ compileRules target source = case parseSyntax source of
 compileRulesDiag :: FilePath -> Target -> Text -> Either (Diag.Diagnostic Text) CoreGrammar
 compileRulesDiag path target source = case parseSyntaxDiag path source of
   Left diag     -> Left diag
-  Right surface -> case elaborate target surface of
-    Left errs     -> Left
-      $ foldl'
-        Diag.addReport
-        (Diag.addFile mempty path (diagnosticSource source))
-        [ Diag.Err Nothing err [] [] | err <- errs ]
+  Right surface -> case elaborateDiag target surface of
+    Left errs     -> Left (elabErrorsToDiagnose path source errs)
     Right grammar -> Right grammar
+
+elabErrorsToDiagnose :: FilePath -> Text -> [ ElabError ] -> Diag.Diagnostic Text
+elabErrorsToDiagnose path source errs
+  = let
+      norm = T.replace "\r\n" "\n" source
+      lineStarts = buildLineStarts norm
+      toReport e
+        = Diag.Err
+          Nothing
+          (eeMessage e)
+          [ ( pos, toMarker kind msg )
+          | ( sp, kind, msg ) <- eeLabels e
+          , Just pos <- [ spanToPosition lineStarts path sp ]
+          ]
+          (map Diag.Note (eeNotes e))
+      toMarker LabelThis  = Diag.This
+      toMarker LabelWhere = Diag.Where
+    in 
+      foldl' Diag.addReport (Diag.addFile mempty path (T.unpack norm)) (map toReport errs)
+
+buildLineStarts :: Text -> IntMap Int
+buildLineStarts src = trd (T.foldl' step ( 0, 1, IntMap.singleton 0 1 ) src)
+  where
+    step ( !off, !lineNum, !m ) '\n'
+      = ( off + 1, lineNum + 1, IntMap.insert (off + 1) (lineNum + 1) m )
+    step ( !off, !lineNum, !m ) _    = ( off + 1, lineNum, m )
+
+    trd ( _, _, m ) = m
+
+offsetToLineCol :: IntMap Int -> Int -> ( Int, Int )
+offsetToLineCol lineStarts off = case IntMap.lookupLE off lineStarts of
+  Just ( startOff, lineNum ) -> ( lineNum, off - startOff + 1 )
+  Nothing -> ( 1, 1 )
+
+spanToPosition :: IntMap Int -> FilePath -> Span -> Maybe Diag.Position
+spanToPosition _ _ NoSpan = Nothing
+spanToPosition lineStarts path (Span s e)
+  = let
+      startPos@( l1, c1 ) = offsetToLineCol lineStarts s
+      endPos
+        = if e <= s
+          then ( l1, c1 + 1 )
+          else offsetToLineCol lineStarts e
+    in 
+      Just (Diag.Position startPos endPos path)
 
 -- | Scan Lua-style @[=[ ... ]=]@ regions.
 scanChunks :: Text -> ( [ Chunk ], [ Diagnostic ] )

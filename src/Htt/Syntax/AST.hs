@@ -25,11 +25,15 @@ module Htt.Syntax.AST
   , Template(..)
   , TemplatePiece(..)
   , TopEntry(..)
+    -- * Source locations
+  , Span(..)
+  , Located(..)
     -- * Surface syntax
   , SurfaceFile(..)
   , TopDecl(..)
   , EntityDecl(..)
   , AliasDecl(..)
+  , SurfaceTemplate(..)
   , FamilyDecl(..)
   , ParamDecl(..)
   , LocalRule(..)
@@ -157,6 +161,32 @@ data CoreGrammar
   }
   deriving ( Show )
 
+-- Source locations ----------------------------------------------------------
+
+-- | Half-open character offset range @[spStart, spEnd)@ in the normalized
+-- @.syntax@ source (@\\r\\n@ normalized to @\\n@).
+data Span = Span !Int !Int | NoSpan
+  deriving ( Eq, Ord, Show )
+
+instance Semigroup Span where
+  NoSpan <> s = s
+  s <> NoSpan = s
+  Span s1 e1 <> Span s2 e2 = Span (min s1 s2) (max e1 e2)
+
+instance Monoid Span where
+  mempty = NoSpan
+
+-- | A surface syntax element paired with its source span.  'Eq' and 'Ord'
+-- ignore the span so structural equality is unaffected by layout edits.
+data Located a = L { locSpan :: !Span, locVal :: a }
+  deriving ( Show, Functor, Foldable, Traversable )
+
+instance Eq a => Eq (Located a) where
+  L _ a == L _ b = a == b
+
+instance Ord a => Ord (Located a) where
+  compare (L _ a) (L _ b) = compare a b
+
 -- Surface syntax ------------------------------------------------------------
 
 newtype SurfaceFile = SurfaceFile [ TopDecl ]
@@ -166,36 +196,50 @@ data TopDecl = TdEntity EntityDecl | TdFamily FamilyDecl
   deriving ( Eq, Show )
 
 data EntityDecl
-  = EntityDecl
-  { edAliases :: [ AliasDecl ], edProds :: [ ProdDecl ], edDeriving :: [ DeriveCond ] }
-  deriving ( Eq, Show )
-
-data AliasDecl = AliasDecl { adName :: Name, adTemplates :: [ ( Target, Template ) ] }
-  deriving ( Eq, Show )
-
-data FamilyDecl
-  = FamilyDecl { fdKind     :: FamilyKind
-               , fdName     :: Name
-               , fdParams   :: [ ParamDecl ]
-               , fdProds    :: [ ProdDecl ]
-               , fdWhere    :: [ LocalRule ]
-               , fdDeriving :: [ DeriveCond ]
+  = EntityDecl { edSpan     :: !Span
+               , edAliases  :: [ AliasDecl ]
+               , edProds    :: [ ProdDecl ]
+               , edDeriving :: [ DeriveCond ]
                }
   deriving ( Eq, Show )
 
-data ParamDecl = ParamDecl { pdName :: Name, pdCaps :: [ Name ] }
+data SurfaceTemplate
+  = SurfaceTemplate
+  { stSpan :: !Span, stTarget :: Target, stBody :: Template, stRefs :: [ Located Name ] }
   deriving ( Eq, Show )
 
-data LocalRule = LocalRule { lrName :: Name, lrProds :: [ ProdDecl ] }
+data AliasDecl = AliasDecl { adName :: Located Name, adTemplates :: [ SurfaceTemplate ] }
   deriving ( Eq, Show )
 
-data DeriveCond = DeriveCond { dcCap :: Name, dcPrems :: [ ( Name, Name ) ] }
+data FamilyDecl
+  = FamilyDecl
+  { fdSpan       :: !Span
+  , fdKind       :: FamilyKind
+  , fdName       :: Located Name
+  , fdParamsSpan :: !Span
+  , fdParams     :: [ ParamDecl ]
+  , fdProds      :: [ ProdDecl ]
+  , fdWhere      :: [ LocalRule ]
+  , fdDeriving   :: [ DeriveCond ]
+  }
   deriving ( Eq, Show )
 
-data ProdDecl = ProdDecl { pdRhs :: [ RhsTok ], pdTemplates :: [ ( Target, Template ) ] }
+data ParamDecl = ParamDecl { pdName :: Located Name, pdCaps :: [ Located Name ] }
   deriving ( Eq, Show )
 
-data RhsTok = RhsTok { rtSpace :: Bool, rtKind :: RhsTokKind }
+data LocalRule = LocalRule { lrName :: Located Name, lrProds :: [ ProdDecl ] }
+  deriving ( Eq, Show )
+
+data DeriveCond
+  = DeriveCond
+  { dcSpan :: !Span, dcCap :: Located Name, dcPrems :: [ ( Located Name, Located Name ) ] }
+  deriving ( Eq, Show )
+
+data ProdDecl
+  = ProdDecl { pdSpan :: !Span, pdRhs :: [ RhsTok ], pdTemplates :: [ SurfaceTemplate ] }
+  deriving ( Eq, Show )
+
+data RhsTok = RhsTok { rtSpan :: !Span, rtSpace :: Bool, rtKind :: RhsTokKind }
   deriving ( Eq, Show )
 
 data RhsTokKind = RkWord Name | RkSym Text | RkQuoted Text | RkMeta Name
