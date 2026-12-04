@@ -173,15 +173,18 @@ derive eqn(X) ::=
 
 ### 3.3 错误处理与 CLI
 
-- **严格失败策略**：扫描并解析目标文件中的**全部**区域，收集所有错误（`no match`、`ambiguity` 及未闭合定界符），输出每处错误的行列号、原始区域片段、以及歧义时的不同渲染候选到 `stderr`，以非零退出码退出，**不写入半成品输出文件**。
+- **严格失败策略**：扫描并解析目标文件中的**全部**区域，收集所有错误（`no match`、`ambiguity` 及未闭合定界符），经 `diagnose` 输出带源码行号、下划线与多 Marker（如重复声明/歧义候选）的富诊断到 `stderr`（TTY 自动彩色，管道/重定向自动降级为无 ANSI 纯文本），以非零退出码退出，**不写入半成品输出文件**。
 - **CLI 形态**（标准 Unix filter）：
   ```text
   htt <rules.syntax> [input] [-o output] [-t target]
+  htt -h | --help
+  htt -V | --version
   ```
   - `rules.syntax`：单个规则文件（暂不支持多文件合并）。
   - `input`：省略时读取 `stdin`。
   - `-o output`：省略时写入 `stdout`。
   - `-t target`：选择渲染目标，默认 `tex`。
+  - `-h` / `--help`、`-V` / `--version`：输出帮助或版本号后正常退出。
 
 ---
 
@@ -199,11 +202,14 @@ derive eqn(X) ::=
 type Name   = Text
 type MetaId = Int
 
-data GExpr
-  = GCon Name [GExpr]   -- 0 元 entity 为 GCon name []；family 为 GCon f args
-  | GVar MetaId         -- 合一变量（?X 或实例化后的新鲜变量）
-  deriving (Eq, Ord, Show)
+-- 自由单子统一运行期合一项（GExpr）与编译期模板参数项（Term）
+data GTerm a
+  = GVar !a
+  | GCon Name [GTerm a]   -- 0 元 entity 为 GCon name []；family 为 GCon f args
+  deriving (Eq, Ord, Show, Functor, Foldable, Traversable)
 
+type GExpr   = GTerm MetaId
+type Term    = GTerm Int
 type Subst   = IntMap GExpr
 type Constrs = IntMap (Set Name)   -- 每个 MetaId 需满足的 derive 能力集合
 
@@ -228,38 +234,42 @@ data DeriveRule = DeriveRule
 2. **运行期 0-span 过滤**：同一位置 `j` 上不消耗输入的 `Predict` 链中，禁止同一构造子出现更深嵌套（同一 span 上不消耗输入的 family 嵌套只保留一层）。
 3. **SPPF 自环跳过**：在构建与遍历解析森林时忽略同 `(head, start, end)` 的空推导自环（Ott 式 vacuous parse 过滤）。
 
-### 4.4 Scannerless Earley 与 SPPF 短路渲染
+### 4.4 两阶段 Scannerless Earley SPPF 与短路渲染
 
 产生式 RHS 编译为元素序列：
 
 ```haskell
 data RhsElem
-  = REOptSpace                      -- 规则中相邻元素间有空白 -> [ \t\r\n]*
-  | RELitWord Text                  -- 词型字面终结符（首尾检查非 XID 边界）
-  | RELitSym Text                   -- 非词型符号字面终结符（精确字节/字符匹配）
-  | REMetavar EntityId Name         -- 原子元变量别名（支持数字/'/受限 _idx 后缀）
-  | RENonTerm (Maybe Name) GExpr    -- 非终结符 / family 引用（可选 binder 名）
+  = REOptSpace                 -- 规则中相邻元素间有空白 -> [ \t\r\n]*
+  | RELitWord Text             -- 词型字面终结符（首尾检查非 XID 边界）
+  | RELitSym Text              -- 非词型符号字面终结符（精确匹配）
+  | REMetavar Name Text Text   -- 原子元变量（binder, alias, base 渲染；支持数字/'/受限 _idx 后缀）
+  | RENonTerm Name Term        -- 非终结符 / family 引用（binder 名, 产生式文法项）
 ```
 
-Earley 运行要点：
-- **Predict 去重**：每个 Chart Item 内部变量在入表前做 α-规范化（按出现顺序重编号 `0, 1, ...`），实现标准去重。
-- **Complete 合一**：当子项在位置 `j` 完成（起点 `i`），与位置 `i` 上等待该槽位的父项做一阶合一 + 能力约束传播，推进 dot 并将推导边记录到 SPPF。
-- **渲染短路防爆炸**：在 SPPF 节点上做记忆化渲染；为精确符合“不同子树被模板忽略时仍算同一输出”的语义，节点缓存去重后的输出集合，在**顶层**一旦收集到 $\ge 2$ 种不同渲染字符串即刻短路返回歧义错误（无需枚举全部 parse tree）。
+Earley 运行分为两阶段（Scott 2008）：
+- **Phase 1（建有限 SPPF）**：
+  - Chart Item 不携带任何渲染文本，入表前按变量出现顺序 α-规范化为 `ItemKey` 映射到唯一 `NodeId`，所有推导记录为入边 `Edge`；
+  - `Complete` 时先检查头部匹配再对子项做 α-freshening，与父项槽位做一阶合一 + 能力约束传播；
+  - 输入文本经 `T.tails` 零拷贝预索引为 `InputView`，避免 UTF-8 `Text` 上的重复线性扫描。
+- **Phase 2（截断半环记忆化渲染）**：
+  - 输出域使用截断半环 `OutSet = OutZero | OutOne !Text | OutAmbig !Text !Text`；
+  - 遍历 SPPF 时维护 `visiting` 栈切断空推导环（仅当求值未触发环截断时写入记忆化缓存），一旦在节点或顶层聚合到 2 种不同字符串即短路返回歧义错误。
 
 ---
 
-## 5. Haskell 最小模块划分
+## 5. Haskell 模块划分
 
-拟使用极简依赖：`base`, `text`, `containers`, `megaparsec`（仅用于解析 `.syntax`；目标扫描、Earley、CLI 均手写）。
+核心依赖：`base`, `text`, `containers`, `transformers`, `megaparsec`, `diagnose`, `prettyprinter`。
 
 | 模块 | 职责 |
 |---|---|
-| `Htt.Syntax.AST` | 表层 AST、`CoreGrammar`、`GExpr`、`RhsElem`、`Template`、`DeriveRule` |
-| `Htt.Syntax.Parser` | `megaparsec` 解析 `.syntax`（注释、空白敏感 RHS、双引号字面量、`{{ target ... }}`、省略 `::=` 简写） |
-| `Htt.Syntax.Elaborate` | 别名归并、原子元变量表、`where` lambda lifting、裸词消歧、binder 与缺省模板合成、递增递归与 arity 校验 |
-| `Htt.Engine.Unify` | 一阶合一（含 occurs check）、能力约束传播、α-规范化 |
-| `Htt.Engine.Earley` | Scannerless Earley + 合一、Unicode 词边界、元变量后缀扫描、0-span 过滤、SPPF 短路渲染 |
-| `Htt.Filter` & `app/Main.hs` | Lua 风格 `[=[...]=]` 扫描与行列号追踪、顶层声明按序尝试、错误汇总格式化、Unix filter CLI |
+| `Htt.Syntax.AST` | 表层 AST（附 `Span`/`Located`/`SurfaceTemplate`）、`CoreGrammar`、`GTerm a`、`RhsElem`、`Template`、`DeriveRule` |
+| `Htt.Syntax.Parser` | `megaparsec` 解析 `.syntax`（注释剥离、空白敏感 RHS、双引号字面量、`{{ target ... }}`、`O(1)` 偏移采集与 `diagnose` 语法报错） |
+| `Htt.Syntax.Elaborate` | 别名归并、原子元变量预排序、`where` lambda lifting、裸词消歧、binder 与缺省模板合成、全量静态检查与多 Marker `ElabError` |
+| `Htt.Engine.Unify` | 一阶合一（含 occurs check）与能力约束传播 |
+| `Htt.Engine.Earley` | 两阶段 Scannerless Earley SPPF、`InputView` 索引、Unicode 词边界、元变量后缀扫描、0-span 过滤、`OutSet` 截断半环短路渲染 |
+| `Htt.Filter` & `app/Main.hs` | Lua 风格 `[=[...]=]` 扫描、顶层声明按序尝试、行表延迟偏移转行列、`diagnose` 渲染与 `htt` CLI（含 `-h`/`--help`、`-V`/`--version`） |
 
 ---
 
