@@ -1,0 +1,10 @@
+% 正确用例集：覆盖元变量后缀、STLC、嵌套多态 family、能力传播、Lua 定界符与同输出无歧义
+1. Metavars & suffixes: $[[ expr1 ]]$, $[[ expr' ]]$, $[[ expr1' ]]$, $[[ expr_i ]]$, $[[ expr_i1 ]]$, $[[ value'_j ]]$
+2. Lambda & if: $[[ \ x1 : int -> bool . if x1 then value1 else expr' ]]$
+3. Same-output left/right arrow (not ambiguous): $[[ type1 -> type2 -> ty' ]]$
+4. Small-step reduction (`--` comment does not eat `-->`): $[[ (\ x : int . x) --> value1 ]]$
+5. Denotational brackets via Lua delimiter: $[=[ [[ \ x : bool . x ]] ]=]$
+6. Deeply nested polymorphic `eqn(list(list(expr)))`: $[=[ [[expr1, value2], []] = [[expr_i]] ]=]$
+7. Conjunctive capability `pair(list(expr), list(type))`: $[[ <[expr1], [int]> = <[], [type1 -> bool]> ]]$
+8. Polymorphic empty list unification: $[[ [] = [expr1, expr2] ]]$
+9. Non-eqn category still works in non-eqn `pair`: $[[ <expr1, pure> ]]$

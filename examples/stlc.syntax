@@ -1,0 +1,43 @@
+-- STLC + Lists + Pairs + Polymorphic Equality (.syntax showcase, tex + typst)
+
+i {{ tex i }} {{ typst i }}, j {{ tex j }} {{ typst j }}, n {{ tex n }} {{ typst n }}
+x {{ tex x }} {{ typst x }}, y {{ tex y }} {{ typst y }}
+
+type {{ tex \tau }} {{ typst tau }}, ty {{ tex \sigma }} {{ typst sigma }} ::=
+| int {{ tex \mathsf{Int} }} {{ typst "Int" }}
+| bool {{ tex \mathsf{Bool} }} {{ typst "Bool" }}
+| ( t@type ) {{ tex ([[t]]) }} {{ typst ([[t]]) }}
+| t1@type -> t2@type {{ tex [[t1]] \to [[t2]] }} {{ typst [[t1]] -> [[t2]] }}
+| t1@type * t2@type {{ tex ([[t1]] \times [[t2]]) }} {{ typst ([[t1]] times [[t2]]) }}
+deriving (eqn)
+
+-- Category without `deriving (eqn)` to test capability rejection
+effect {{ tex \varepsilon }} {{ typst epsilon }} ::=
+| pure {{ tex \emptyset }} {{ typst nothing }}
+| io {{ tex \mathsf{IO} }} {{ typst "IO" }}
+
+expr {{ tex e }} {{ typst e }}, value {{ tex v }} {{ typst v }} ::=
+| x
+| ( e@expr ) {{ tex ([[e]]) }} {{ typst ([[e]]) }}
+| \ v@x : t@type . body@expr {{ tex \lambda [[v]]{:}[[t]].\, [[body]] }} {{ typst lambda [[v]]: [[t]]. [[body]] }}
+| if c@expr then t@expr else f@expr {{ tex \mathsf{if}\ [[c]]\ \mathsf{then}\ [[t]]\ \mathsf{else}\ [[f]] }} {{ typst "if" [[c]] "then" [[t]] "else" [[f]] }}
+| "[[" e@expr "]]" {{ tex \llbracket [[e]] \rrbracket }} {{ typst bracket.l.double [[e]] bracket.r.double }}
+deriving (eqn)
+
+grammar list(X) ::=
+| "[" "]" {{ tex [] }} {{ typst [] }}
+| "[" xs@items "]" {{ tex [ [[xs]] ] }} {{ typst [ [[xs]] ] }}
+where
+  items ::= x@X | x@X "," xs@items {{ tex [[x]], [[xs]] }} {{ typst [[x]], [[xs]] }}
+deriving (eqn if X derives eqn)
+
+grammar pair(X, Y) ::=
+| "<" l@X "," r@Y ">" {{ tex \langle [[l]], [[r]] \rangle }} {{ typst chevron.l [[l]], [[r]] chevron.r }}
+deriving (eqn if X derives eqn and Y derives eqn)
+
+derive eqn(X) ::=
+| l@X "=" r@X {{ tex [[l]] = [[r]] }} {{ typst [[l]] = [[r]] }}
+
+judgement ::=
+| e1@expr --> e2@expr {{ tex [[e1]] \longrightarrow [[e2]] }} {{ typst [[e1]] --> [[e2]] }}
+| eq@eqn(?X) {{ tex [[eq]] }} {{ typst [[eq]] }}

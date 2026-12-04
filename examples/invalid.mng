@@ -1,0 +1,13 @@
+% 错误用例集：每行触发一类严格模式报错（供验证全文件错误汇总与精确行列号）
+\item[1] capability missing (direct): [[ pure = io ]]
+\item[2] capability missing (list): [[ [pure] = [io] ]]
+\item[3] conjunctive capability half-missing: [[ <expr1, pure> = <expr2, io> ]]
+\item[4] ?X equality mismatch (expr vs type): [[ expr1 = int ]]
+\item[5] ?X nesting depth mismatch: [=[ [expr1] = [[expr1]] ]=]
+\item[6] bad suffix (mixed digits + underscore): [[ expr1_2 ]]
+\item[7] bad suffix (undeclared subscript): [[ expr_foo ]]
+\item[8] non-atomic nonterminal name: [[ judgement ]]
+\item[9] hidden `where` rule name: [[ items ]]
+\item[10] word boundary (`ifx` != `if`): [[ ifx expr1 then expr2 else expr3 ]]
+\item[11] ambiguity (distinct parenthesizations): [[ type1 * type2 * type3 ]]
+\item[12] unclosed delimiter: [=[ expr1
