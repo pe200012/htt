@@ -137,6 +137,9 @@ tests
     , ( "diagnose renders .syntax errors", testDiagnoseSyntax )
     , ( "diagnose locates elaboration errors with multi-markers", testDiagnoseElaboration )
     , ( "CLI --help, --version and CRLF spans", testCliFlagsAndCrlf )
+    , ( "bare digits, underscores and committed production-line errors"
+      , testBareDigitsAndLineCommit
+      )
     ]
 
 -- A. Lexing and surface syntax ---------------------------------------------
@@ -859,3 +862,24 @@ testCliFlagsAndCrlf = do
     Left diagnostics -> do
       let rendered = renderDiagnostic (toDiagnose "win.mng" crlfInput diagnostics)
       assertTrue "CRLF target span" (T.isInfixOf "win.mng@2:5-2:15" rendered)
+
+testBareDigitsAndLineCommit :: IO ()
+testBareDigitsAndLineCommit = do
+  let validSource
+        = T.unlines
+          [ "x {{ tex x }}"
+          , "p ::= | x | p . 0 {{ tex [[p]].\\mathsf{0} }} | p . 1 {{ tex [[p]].\\mathsf{1} }}"
+          , "r {{ tex r }} ::= | r [ k@x ]_ m@x {{ tex [[r]][[[k]]]_{[[m]]} }}"
+          ]
+  grammar <- compile "tex" validSource
+  assertEntity "bare 0 literal" grammar "p" "x.0" [ "x.\\mathsf{0}" ]
+  assertEntity "bare 1 literal" grammar "p" "x . 1" [ "x.\\mathsf{1}" ]
+  assertEntity "bare ]_ literal" grammar "r" "r[x1]_ x2" [ "r[x_{1}]_{x_{2}}" ]
+  case compileRulesDiag "rules.syntax" "tex" "expr {{ tex e }} ::=\n  | expr {{ }}\n" of
+    Right _         -> throwIO (userError "expected empty template target error")
+    Left diagnostic -> do
+      let rendered = renderDiagnostic diagnostic
+      assertTrue
+        "error stays inside production line"
+        (T.isInfixOf "template requires a target name" rendered)
+      assertTrue "does not rewind to line-start |" (not (T.isInfixOf "unexpected '|'" rendered))

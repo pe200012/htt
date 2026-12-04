@@ -193,7 +193,19 @@ pTopDecl = do
   col <- pIndent
   if col /= 1
     then fail "top-level declaration must start in column 1"
-    else (TdFamily <$> try pFamilyDecl) <|> (TdEntity <$> pEntityDecl)
+    else do
+      isFamily <- option False (True <$ lookAhead (try pFamilyHeaderPrefix))
+      if isFamily
+        then TdFamily <$> pFamilyDecl
+        else TdEntity <$> pEntityDecl
+
+pFamilyHeaderPrefix :: P ()
+pFamilyHeaderPrefix = do
+  _ <- (FamilyGrammar <$ kw "grammar") <|> (FamilyDerive <$ kw "derive")
+  hspace
+  _ <- pIdent
+  hspace
+  void (char '(')
 
 -- Families ------------------------------------------------------------------
 
@@ -271,7 +283,7 @@ pAliasList = do
 pAlias :: P AliasDecl
 pAlias = do
   name <- located pIdent
-  templates <- many (try (hspace *> pTemplate))
+  templates <- many (try (hspace *> lookAhead (string "{{")) *> pTemplate)
   pure (AliasDecl name templates)
 
 -- Productions ---------------------------------------------------------------
@@ -283,7 +295,7 @@ pAlias = do
 pProdsAfterColonEq :: (Int -> Bool) -> P ( [ ProdDecl ], [ DeriveCond ] )
 pProdsAfterColonEq allowed = do
   ( inlineProds, inlineDers ) <- pOptionalInline
-  lineParts <- many (try (skipBlankLines *> pProdLine allowed))
+  lineParts <- many (pProdLine allowed)
   let lineProds = concatMap fst lineParts
       lineDers  = concatMap snd lineParts
   pure ( inlineProds ++ lineProds, inlineDers ++ lineDers )
@@ -297,7 +309,7 @@ pOptionalInline = do
     else do
       _ <- optional (try (char '|' *> hspace))
       first <- pProdRest
-      rest <- many (try (hspace *> char '|' *> hspace *> pProdRest))
+      rest <- many (try (hspace *> char '|' *> hspace) *> pProdRest)
       hspace
       ders <- option [] (try pDerivingGroup)
       hspace
@@ -306,14 +318,14 @@ pOptionalInline = do
 
 pProdLine :: (Int -> Bool) -> P ( [ ProdDecl ], [ DeriveCond ] )
 pProdLine allowed = do
-  col <- pIndent
-  if allowed col
-    then pure ()
-    else fail "production line is not indented enough"
-  _ <- char '|'
+  try $ do
+    skipBlankLines
+    col <- pIndent
+    unless (allowed col) (fail "production line is not indented enough")
+    void (char '|')
   hspace
   first <- pProdRest
-  rest <- many (try (hspace *> char '|' *> hspace *> pProdRest))
+  rest <- many (try (hspace *> char '|' *> hspace) *> pProdRest)
   hspace
   ders <- option [] (try pDerivingGroup)
   hspace
@@ -325,7 +337,7 @@ pProdRest = do
   start <- getOffset
   toks <- many pRhsTok
   hspace
-  templates <- many (try (pTemplate <* hspace))
+  templates <- many (pTemplate <* hspace)
   let sp = case foldMap rtSpan toks <> foldMap stSpan templates of
         NoSpan -> Span start start
         box    -> box
@@ -379,10 +391,13 @@ pRhsRun = do
 isRhsSymbol :: Char -> Bool
 isRhsSymbol c = c `elem` ("(),@" :: String) || isRhsRunChar c
 
--- | Symbol characters that may form a maximal operator token.
+-- | Symbol characters that may form a maximal operator token.  Non-start
+-- identifier continuations such as digits (@0@, @1@) and underscores (@_@)
+-- are included here so bare literals like @p . 0@ and @]_@ parse without
+-- requiring quotes; identifier-start characters still go to 'pRhsWord'.
 isRhsRunChar :: Char -> Bool
 isRhsRunChar c
-  = not (isSpace c) && not (isIdentCont c) && c /= '"' && c `notElem` ("(),@" :: String)
+  = not (isSpace c) && not (isIdentStart c) && c /= '"' && c `notElem` ("(),@" :: String)
 
 pQuoted :: P Text
 pQuoted = do
@@ -424,17 +439,18 @@ pWhereBlock = do
   kw "where"
   hspace
   eol
-  many (try (skipBlankLines *> pLocalRule col))
+  many (pLocalRule col)
 
 pLocalRule :: Int -> P LocalRule
 pLocalRule minCol = do
-  col <- pIndent
-  if col > minCol
-    then pure ()
-    else fail "local rule must be indented more than 'where'"
-  name <- located pIdent
-  hspace
-  _ <- string "::="
+  name <- try $ do
+    skipBlankLines
+    col <- pIndent
+    unless (col > minCol) (fail "local rule must be indented more than 'where'")
+    n <- located pIdent
+    hspace
+    _ <- string "::="
+    pure n
   hspace
   ( prods, ders ) <- pProdsAfterColonEq (> minCol)
   unless (null ders) (fail "local rules cannot have deriving clauses")
@@ -487,7 +503,7 @@ pPremise = do
 pTemplate :: P SurfaceTemplate
 pTemplate = do
   start <- getOffset
-  _ <- string "{{"
+  _ <- try (string "{{")
   bodyStart <- getOffset
   body <- T.pack <$> manyTill anySingle (try (string "}}"))
   end <- getOffset
@@ -541,9 +557,9 @@ templatePiecesAt off t
                   in 
                     ( lit pre ++ TpRef name : moreP, L (Span refOff refEnd) name : moreRef )
                 else let
-                    ( moreP, moreRef ) = templatePiecesAt (refOff + 2) afterOpen
+                    ( moreP, moreRef ) = templatePiecesAt (refOff + 1) (T.drop 1 suffix)
                   in 
-                    ( lit pre ++ TpLit "[[" : moreP, moreRef )
+                    ( lit pre ++ TpLit "[" : moreP, moreRef )
   where
     lit x = [ TpLit x | not (T.null x) ]
 
