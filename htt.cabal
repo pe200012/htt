@@ -1,0 +1,90 @@
+cabal-version: 2.2
+
+-- This file has been generated from package.yaml by hpack version 0.39.1.
+--
+-- see: https://github.com/sol/hpack
+
+name:           htt
+version:        0.1.0.0
+description:    Please see the README on GitHub at <https://github.com/pe200012/htt#readme>
+homepage:       https://github.com/pe200012/htt#readme
+bug-reports:    https://github.com/pe200012/htt/issues
+author:         pe200012
+maintainer:     1326263755@qq.com
+copyright:      2026 pe200012
+license:        BSD-3-Clause
+license-file:   LICENSE
+build-type:     Simple
+extra-source-files:
+    README.md
+    CHANGELOG.md
+
+source-repository head
+  type: git
+  location: https://github.com/pe200012/htt
+
+library
+  exposed-modules:
+      Htt.Engine.Earley
+      Htt.Engine.Unify
+      Htt.Filter
+      Htt.Syntax.AST
+      Htt.Syntax.Elaborate
+      Htt.Syntax.Parser
+  other-modules:
+      Paths_htt
+  autogen-modules:
+      Paths_htt
+  hs-source-dirs:
+      src
+  ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wmissing-export-lists -Wmissing-home-modules -Wpartial-fields -Wredundant-constraints
+  build-depends:
+      base >=4.7 && <5
+    , containers
+    , diagnose
+    , megaparsec
+    , prettyprinter
+    , text
+    , transformers
+  default-language: Haskell2010
+
+executable htt-exe
+  main-is: Main.hs
+  other-modules:
+      Paths_htt
+  autogen-modules:
+      Paths_htt
+  hs-source-dirs:
+      app
+  ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wmissing-export-lists -Wmissing-home-modules -Wpartial-fields -Wredundant-constraints -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+      base >=4.7 && <5
+    , containers
+    , diagnose
+    , htt
+    , megaparsec
+    , prettyprinter
+    , text
+    , transformers
+  default-language: Haskell2010
+
+test-suite htt-test
+  type: exitcode-stdio-1.0
+  main-is: Spec.hs
+  other-modules:
+      Paths_htt
+  autogen-modules:
+      Paths_htt
+  hs-source-dirs:
+      test
+  ghc-options: -Wall -Wcompat -Widentities -Wincomplete-record-updates -Wincomplete-uni-patterns -Wmissing-export-lists -Wmissing-home-modules -Wpartial-fields -Wredundant-constraints -threaded -rtsopts -with-rtsopts=-N
+  build-depends:
+      base >=4.7 && <5
+    , containers
+    , diagnose
+    , htt
+    , megaparsec
+    , prettyprinter
+    , text
+    , transformers
+  default-language: Haskell2010

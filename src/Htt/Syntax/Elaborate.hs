@@ -1,0 +1,608 @@
+{-# LANGUAGE OverloadedStrings #-}
+
+-- | Elaboration of surface syntax into the core grammar: alias merging,
+-- @where@ lambda lifting, bare-word disambiguation, binder/default-template
+-- synthesis and the static checks required by the design.
+module Htt.Syntax.Elaborate ( elaborate ) where
+
+import           Control.Monad                    ( foldM, forM, forM_, unless, when )
+import           Control.Monad.Trans.State.Strict ( StateT(..), modify, runStateT )
+
+import           Data.Graph                       ( SCC(..), stronglyConnComp )
+import qualified Data.IntMap.Strict               as IntMap
+import           Data.List                        ( nub )
+import           Data.Map.Strict                  ( Map )
+import qualified Data.Map.Strict                  as Map
+import           Data.Maybe                       ( fromMaybe, isJust )
+import           Data.Set                         ( Set )
+import qualified Data.Set                         as Set
+import           Data.Text                        ( Text )
+import qualified Data.Text                        as T
+
+import           Htt.Syntax.AST
+
+-- Elaboration monad ---------------------------------------------------------
+
+type Elab a = StateT [ Text ] (Either [ Text ]) a
+
+report :: Text -> Elab ()
+report msg = modify (++ [ msg ])
+
+fatal :: Text -> Elab a
+fatal msg = StateT $ \es -> Left (es ++ [ msg ])
+
+finish :: Elab a -> Either [ Text ] a
+finish action = case runStateT action [] of
+  Left es         -> Left es
+  Right ( a, es )
+    | null es -> Right a
+    | otherwise -> Left es
+
+-- Symbol tables -------------------------------------------------------------
+
+data Symtab
+  = Symtab { stAliasToEntity :: Map Name Name
+           , stEntityDecls   :: Map Name EntityDecl
+           , stEntityOrder   :: [ Name ]
+           , stFamilies      :: Map Name FamilyDecl
+           , stTopDecls      :: [ TopEntry ]
+           , stCapabilities  :: Set Name
+           }
+
+buildSymtab :: SurfaceFile -> Elab Symtab
+buildSymtab (SurfaceFile decls) = foldM addDecl initial decls
+  where
+    initial
+      = Symtab { stAliasToEntity = Map.empty
+               , stEntityDecls   = Map.empty
+               , stEntityOrder   = []
+               , stFamilies      = Map.empty
+               , stTopDecls      = []
+               , stCapabilities  = Set.empty
+               }
+
+    addDecl tab (TdEntity ed) = addEntity tab ed
+    addDecl tab (TdFamily fd) = addFamily tab fd
+
+    addEntity tab ed = do
+      let names = map adName (edAliases ed)
+      case names of
+        [] -> fatal "entity declaration has no names"
+        (canonical : _) -> do
+          forM_ names $ \n -> do
+            when (Map.member n (stAliasToEntity tab)) $ fatal ("duplicate alias '" <> n <> "'")
+            when (Map.member n (stFamilies tab))
+              $ fatal ("'" <> n <> "' is already declared as a family")
+          let aliasMap = foldl' (\m n -> Map.insert n canonical m) (stAliasToEntity tab) names
+          pure
+            tab { stAliasToEntity = aliasMap
+                , stEntityDecls   = Map.insert canonical ed (stEntityDecls tab)
+                , stEntityOrder   = stEntityOrder tab ++ [ canonical ]
+                , stTopDecls      = stTopDecls tab ++ [ TopEntity canonical ]
+                }
+
+    addFamily tab fd = do
+      let name = fdName fd
+      when (Map.member name (stFamilies tab))
+        $ fatal ("duplicate declaration of family '" <> name <> "'")
+      when (Map.member name (stAliasToEntity tab))
+        $ fatal ("'" <> name <> "' is already declared as an entity")
+      let caps' = case fdKind fd of
+            FamilyDerive  -> Set.insert name (stCapabilities tab)
+            FamilyGrammar -> stCapabilities tab
+      pure
+        tab { stFamilies     = Map.insert name fd (stFamilies tab)
+            , stCapabilities = caps'
+            , stTopDecls     = stTopDecls tab ++ [ TopFamily name ]
+            }
+
+-- Context for elaborating one production -----------------------------------
+
+data Ctx
+  = Ctx
+  { cxParams :: Map Name Int, cxLocals :: Map Name Name, cxArity :: Int, cxMetas :: Map Name Int }
+
+emptyCtx :: Ctx
+emptyCtx = Ctx Map.empty Map.empty 0 Map.empty
+
+-- Entry point ---------------------------------------------------------------
+
+elaborate :: Target -> SurfaceFile -> Either [ Text ] CoreGrammar
+elaborate target file = finish $ do
+  tab <- buildSymtab file
+  checkCapabilities tab
+  entityRaw <- forM (stEntityOrder tab) $ \canonical -> entityProds target tab canonical
+  familyRaw <- forM (Map.toList (stFamilies tab)) (uncurry (familyProds target tab))
+  let allRaw    = concat entityRaw ++ concatMap fst familyRaw
+      numbered  = zip [ 0 :: Int .. ] allRaw
+      prodMap   = IntMap.fromList [ ( i, p ) | ( i, RawProd _ _ p ) <- numbered ]
+      byHead    = Map.fromListWith (flip (++)) [ ( rpHead r, [ i ] ) | ( i, r ) <- numbered ]
+      entityIds = Map.fromList (zip (stEntityOrder tab) [ 0 :: Int .. ])
+      entityMap
+        = IntMap.fromList
+          [ ( eid
+            , CoreEntity { ceId    = eid
+                         , ceName  = name
+                         , ceProds = [ i | ( i, RawProd h _ _ ) <- numbered, h == name ]
+                         }
+            )
+          | ( name, eid ) <- Map.toList entityIds
+          ]
+      familyMap
+        = Map.fromList
+          [ ( cfName fam
+            , fam { cfProds = [ i | ( i, RawProd h _ _ ) <- numbered, h == cfName fam ] }
+            )
+          | fam <- concatMap snd familyRaw
+          ]
+  checkIncreasingRecursion familyMap numbered
+  deriveTable <- buildDeriveTable tab
+  let atomicAliases
+        = [ ( adName a, base )
+          | canonical <- stEntityOrder tab
+          , Just ed <- [ Map.lookup canonical (stEntityDecls tab) ]
+          , a <- edAliases ed
+          , not (null (adTemplates a))
+          , let base = fromMaybe (adName a) (lookup target (adTemplates a) >>= constantTemplate)
+          ]
+      literalWords
+        = Set.fromList [ txt | ( _, raw ) <- numbered, RELitWord txt <- cpRhs (rpProd raw) ]
+      declared
+        = literalWords
+        `Set.union` Set.fromList
+          (Map.keys (stAliasToEntity tab) ++ Map.keys (stFamilies tab) ++ Map.keys familyMap)
+  pure
+    CoreGrammar
+    { cgProds           = prodMap
+    , cgProdsByHead     = byHead
+    , cgEntities        = entityMap
+    , cgEntityByName    = entityIds
+        `Map.union` Map.fromList
+          [ ( alias, cid )
+          | ( alias, canonical ) <- Map.toList (stAliasToEntity tab)
+          , Just cid <- [ Map.lookup canonical entityIds ]
+          ]
+    , cgFamilies        = familyMap
+    , cgVisibleFamilies = Set.fromList (Map.keys (stFamilies tab))
+    , cgVisibleEntities = Map.keys entityIds
+    , cgDeriveTable     = deriveTable
+    , cgCapabilities    = stCapabilities tab
+    , cgTopEntries      = stTopDecls tab
+    , cgDeclaredNames   = declared
+    , cgAtomicAliases   = atomicAliases
+    }
+
+data RawProd = RawProd { rpHead :: Name, rpArity :: Int, rpProd :: CoreProd }
+
+-- Entities ------------------------------------------------------------------
+
+entityProds :: Target -> Symtab -> Name -> Elab [ RawProd ]
+entityProds target tab canonical = do
+  let ed
+        = fromMaybe
+          (error "internal: missing entity declaration")
+          (Map.lookup canonical (stEntityDecls tab))
+      aliases = edAliases ed
+  forM_ aliases $ \a -> forM_ (adTemplates a) $ \( _, tmpl ) -> unless (null (templateRefs tmpl))
+    $ report ("template of atomic alias '" <> adName a <> "' cannot use [[...]] references")
+  let atomic
+        = [ ( adName a, fromMaybe (adName a) (lookup target (adTemplates a) >>= constantTemplate) )
+          | a <- aliases
+          , not (null (adTemplates a))
+          ]
+      atomicProds
+        = [ RawProd
+            canonical
+            0
+            CoreProd { cpHead      = canonical
+                     , cpArity     = 0
+                     , cpMetaCount = 0
+                     , cpRhs       = [ REMetavar "$mv" aliasName base ]
+                     , cpTemplate  = Template [ TpRef "$mv" ]
+                     }
+          | ( aliasName, base ) <- atomic
+          ]
+  explicit <- forM (edProds ed) $ \pd -> do
+    p <- elabProd tab emptyCtx target canonical 0 pd
+    pure (RawProd canonical 0 p)
+  pure (atomicProds ++ explicit)
+
+-- Families ------------------------------------------------------------------
+
+familyProds :: Target -> Symtab -> Name -> FamilyDecl -> Elab ( [ RawProd ], [ CoreFamily ] )
+familyProds target tab name fd = do
+  let params     = fdParams fd
+      arity      = length params
+      baseCaps   = [ pdCaps p | p <- params ]
+      caps       = case fdKind fd of
+        FamilyDerive  -> [ if i == (0 :: Int)
+                           then name : c
+                           else c
+                         | ( i, c ) <- zip [ 0 .. ] baseCaps
+                         ]
+        FamilyGrammar -> baseCaps
+      paramMap   = Map.fromList (zip (map pdName params) [ 0 .. ])
+      visibleCtx = Ctx paramMap localMap arity Map.empty
+      localNames = map lrName (fdWhere fd)
+      localMap   = Map.fromList [ ( n, name <> "/" <> n ) | n <- localNames ]
+      localCtx   = Ctx paramMap localMap arity Map.empty
+  when (fdKind fd == FamilyDerive && arity /= 1)
+    $ report ("derive family '" <> name <> "' must take exactly one parameter")
+  when (length (nub localNames) /= length localNames)
+    $ report ("duplicate local rule in 'where' block of '" <> name <> "'")
+  forM_ localNames $ \n -> when (Map.member n paramMap)
+    $ report ("local rule '" <> n <> "' shadows a parameter of '" <> name <> "'")
+  visibleProds <- forM (fdProds fd) $ \pd -> do
+    p <- elabProd tab visibleCtx target name arity pd
+    pure (RawProd name arity p)
+  localProds <- fmap concat $ forM (fdWhere fd) $ \lr -> do
+    let hidden = fromMaybe (name <> "/" <> lrName lr) (Map.lookup (lrName lr) localMap)
+    forM (lrProds lr) $ \pd -> do
+      p <- elabProd tab localCtx target hidden arity pd
+      pure (RawProd hidden arity p)
+  let visibleFamily
+        = CoreFamily
+        { cfName = name, cfArity = arity, cfKind = fdKind fd, cfParamCaps = caps, cfProds = [] }
+      hiddenFamilies
+        = [ CoreFamily { cfName      = hidden
+                       , cfArity     = arity
+                       , cfKind      = FamilyGrammar
+                       , cfParamCaps = caps
+                       , cfProds     = []
+                       }
+          | hidden <- Map.elems localMap
+          ]
+  pure ( visibleProds ++ localProds, visibleFamily : hiddenFamilies )
+
+-- Production elaboration ----------------------------------------------------
+
+data Atom = AtomTok RhsTok | AtomApp RhsTok RhsTok [ RhsTok ] RhsTok | AtomBinder RhsTok Atom
+
+data VKind = VNonTerm Term | VFamily Term | VMeta Text Text | VMetaSlot Term
+
+data Flat = FlatLit Bool Text Bool | FlatVal Bool VKind (Maybe Name) (Maybe Name)
+
+structure :: Symtab -> [ RhsTok ] -> Elab [ Atom ]
+structure _ []         = pure []
+structure tab (t : ts)
+  | RkWord _ <- rtKind t
+    , at : rest <- ts
+    , RkSym "@" <- rtKind at
+    , not (rtSpace at)
+    , (u : us) <- rest
+    , not (rtSpace u)
+    = do
+      parsed <- atomAt tab (u : us)
+      case parsed of
+        Nothing -> fatal "unbalanced parentheses in production right-hand side"
+        Just ( inner, remaining ) -> do
+          more <- structure tab remaining
+          pure (AtomBinder t inner : more)
+structure tab (t : ts) = do
+  parsed <- atomAt tab (t : ts)
+  case parsed of
+    Just ( a, rest ) -> (a :) <$> structure tab rest
+    Nothing          -> fatal "unbalanced parentheses in production right-hand side"
+
+-- | A declared family followed immediately by an unmatched '(' is a compile
+-- error rather than a silent literal fallback.  Other bare parentheses (for
+-- example half-open intervals) remain ordinary literal tokens.
+atomAt :: Symtab -> [ RhsTok ] -> Elab (Maybe ( Atom, [ RhsTok ] ))
+atomAt _ []         = pure Nothing
+atomAt tab (t : ts)
+  | RkWord name <- rtKind t, (o : rest) <- ts, RkSym "(" <- rtKind o, not (rtSpace o)
+    = case parenGroup rest of
+      Just ( inner, close, remaining ) -> pure (Just ( AtomApp t o inner close, remaining ))
+      Nothing
+        | Map.member name (stFamilies tab) -> fatal
+          ("unclosed family application '" <> name <> "('")
+        | otherwise -> pure (Just ( AtomTok t, ts ))
+atomAt _ (t : ts)   = pure (Just ( AtomTok t, ts ))
+
+parenGroup :: [ RhsTok ] -> Maybe ( [ RhsTok ], RhsTok, [ RhsTok ] )
+parenGroup = go (0 :: Int) []
+  where
+    go _ _ [] = Nothing
+    go depth acc (t : ts)
+      | RkSym "(" <- rtKind t = go (depth + 1) (t : acc) ts
+      | RkSym ")" <- rtKind t
+        = if depth == 0
+          then Just ( reverse acc, t, ts )
+          else go (depth - 1) (t : acc) ts
+      | otherwise = go depth (t : acc) ts
+
+elabProd :: Symtab -> Ctx -> Target -> Name -> Int -> ProdDecl -> Elab CoreProd
+elabProd tab ctx target headName arity pd = do
+  atoms <- structure tab (pdRhs pd)
+  let metaNames = collectMetas atoms
+      metaMap   = Map.fromList (zip metaNames [ arity .. ])
+      ctx'      = ctx { cxMetas = metaMap }
+  flat <- concat <$> mapM (flattenAtom tab ctx') atoms
+  let suggestions = [ n | FlatVal _ _ _ (Just n) <- flat ]
+      counts      = Map.fromListWith (+) [ ( n, 1 :: Int ) | n <- suggestions ]
+  ( elemsRev, piecesRev, binders )
+    <- foldM (assign headName counts) ( [], [], Set.empty ) (zip [ 0 :: Int .. ] flat)
+  let elems         = elemsRev
+      defaultPieces = piecesRev
+      template      = case lookup target (pdTemplates pd) of
+        Just t  -> t
+        Nothing -> Template defaultPieces
+  forM_ (pdTemplates pd) $ \( _, tmpl ) -> checkTemplateRefs counts binders tmpl
+  pure
+    CoreProd { cpHead      = headName
+             , cpArity     = arity
+             , cpMetaCount = Map.size metaMap
+             , cpRhs       = elems
+             , cpTemplate  = template
+             }
+
+assign :: Name
+       -> Map Name Int
+       -> ( [ RhsElem ], [ TemplatePiece ], Set Name )
+       -> ( Int, Flat )
+       -> Elab ( [ RhsElem ], [ TemplatePiece ], Set Name )
+assign headName counts ( elems, pieces, binders ) ( idx, item ) = case item of
+  FlatLit space txt isWord -> do
+    let elemKind
+          = if isWord
+            then RELitWord txt
+            else RELitSym txt
+    pure
+      ( elems ++ guardedSpace (not (null elems) && space) ++ [ elemKind ]
+      , pieces ++ guardedPieceSpace (not (null pieces) && space) ++ [ TpLit txt ]
+      , binders
+      )
+  FlatVal space kind explicitBinder suggested -> do
+    let binder = case explicitBinder of
+          Just n  -> n
+          Nothing -> case suggested of
+            Just n
+              | Map.findWithDefault 0 n counts == 1 -> n
+            _      -> "$" <> T.pack (show idx)
+    when (Set.member binder binders && isJust explicitBinder)
+      $ report ("duplicate binder '" <> binder <> "' in a production of '" <> headName <> "'")
+    let referenceable = isJust explicitBinder || Map.findWithDefault 0 binder counts == 1
+        binders'
+          = if referenceable
+            then Set.insert binder binders
+            else binders
+    pure
+      ( elems ++ guardedSpace (not (null elems) && space) ++ [ toElem binder kind ]
+      , pieces ++ guardedPieceSpace (not (null pieces) && space) ++ [ TpRef binder ]
+      , binders'
+      )
+  where
+    guardedSpace True  = [ REOptSpace ]
+    guardedSpace False = []
+
+    guardedPieceSpace True  = [ TpLit " " ]
+    guardedPieceSpace False = []
+
+toElem :: Name -> VKind -> RhsElem
+toElem binder (VNonTerm term)        = RENonTerm binder term
+toElem binder (VFamily term)         = RENonTerm binder term
+toElem binder (VMetaSlot term)       = RENonTerm binder term
+toElem binder (VMeta aliasName base) = REMetavar binder aliasName base
+
+checkTemplateRefs :: Map Name Int -> Set Name -> Template -> Elab ()
+checkTemplateRefs counts binders tmpl = forM_ (templateRefs tmpl) $ \ref
+  -> unless (Set.member ref binders) $ case Map.lookup ref counts of
+    Just n
+      | n > 1 -> report
+        ("template variable '[["
+         <> ref
+         <> "]]' is ambiguous: the nonterminal appears "
+         <> T.pack (show n)
+         <> " times; use an explicit binder")
+    _      -> report ("unknown template variable '[[" <> ref <> "]]'")
+
+templateRefs :: Template -> [ Name ]
+templateRefs (Template ps) = [ n | TpRef n <- ps ]
+
+-- | Turn an atom into flat literal/value items.  Non-family @word(...)@
+-- groups are decomposed into their literal token sequence, exactly as the
+-- design requires.
+flattenAtom :: Symtab -> Ctx -> Atom -> Elab [ Flat ]
+flattenAtom tab ctx (AtomBinder token inner) = do
+  flats <- flattenAtom tab ctx inner
+  let name = tokenWord token
+  case flats of
+    [ FlatVal _ kind _ suggested ] -> pure [ FlatVal (rtSpace token) kind (Just name) suggested ]
+    _ -> fatal ("binder '" <> name <> "' must name a single nonterminal, family or metavariable")
+
+flattenAtom tab ctx (AtomTok t) = pure (flattenTok tab ctx t)
+
+flattenAtom tab ctx (AtomApp w open inner close)
+  = case Map.lookup (tokenWord w) (stFamilies tab) of
+    Just fd -> do
+      args <- parseArgs tab ctx (length (fdParams fd)) inner
+      pure [ FlatVal (rtSpace w) (VFamily (GCon (fdName fd) args)) Nothing Nothing ]
+    Nothing -> do
+      innerAtoms <- structure tab inner
+      innerFlats <- concat <$> mapM (flattenAtom tab ctx) innerAtoms
+      pure (flattenTok tab ctx w ++ paren open ++ innerFlats ++ paren close)
+
+paren :: RhsTok -> [ Flat ]
+paren t = [ FlatLit (rtSpace t) (tokenSym t) False ]
+
+flattenTok :: Symtab -> Ctx -> RhsTok -> [ Flat ]
+flattenTok tab ctx t = case rtKind t of
+  RkQuoted txt -> [ FlatLit (rtSpace t) txt (isWordText txt) ]
+  RkSym s      -> [ FlatLit (rtSpace t) s False ]
+  RkMeta m     -> [ FlatVal (rtSpace t) (VMetaSlot (GVar (metaIndex ctx m))) Nothing Nothing ]
+  RkWord w
+    | Just i <- Map.lookup w (cxParams ctx)
+      -> [ FlatVal (rtSpace t) (VNonTerm (GVar i)) Nothing (Just w) ]
+    | Just hidden <- Map.lookup w (cxLocals ctx)
+      -> [ FlatVal (rtSpace t) (VNonTerm (GCon hidden (paramArgs ctx))) Nothing (Just w) ]
+    | Just canonical <- Map.lookup w (stAliasToEntity tab)
+      -> [ FlatVal (rtSpace t) (VNonTerm (GCon canonical [])) Nothing (Just w) ]
+    | otherwise -> [ FlatLit (rtSpace t) w True ]
+
+metaIndex :: Ctx -> Name -> Int
+metaIndex ctx name
+  = fromMaybe
+    (error ("internal: unregistered meta variable " <> T.unpack name))
+    (Map.lookup name (cxMetas ctx))
+
+paramArgs :: Ctx -> [ Term ]
+paramArgs ctx = [ GVar i | i <- [ 0 .. cxArity ctx - 1 ] ]
+
+tokenWord :: RhsTok -> Name
+tokenWord t = case rtKind t of
+  RkWord w -> w
+  _        -> ""
+
+tokenSym :: RhsTok -> Text
+tokenSym t = case rtKind t of
+  RkSym s -> s
+  _       -> ""
+
+parseArgs :: Symtab -> Ctx -> Int -> [ RhsTok ] -> Elab [ Term ]
+parseArgs tab ctx arity toks = do
+  let parts = splitCommas toks
+  when (length parts /= arity)
+    $ fatal
+      ("family application has "
+       <> T.pack (show (length parts))
+       <> " arguments but arity is "
+       <> T.pack (show arity))
+  mapM (parseTerm tab ctx) parts
+
+splitCommas :: [ RhsTok ] -> [ [ RhsTok ] ]
+splitCommas = go (0 :: Int) [] []
+  where
+    go _ current acc []           = reverse (reverse current : acc)
+    go depth current acc (t : ts)
+      | RkSym "(" <- rtKind t = go (depth + 1) (t : current) acc ts
+      | RkSym ")" <- rtKind t = go (depth - 1) (t : current) acc ts
+      | RkSym "," <- rtKind t, depth == 0 = go depth [] (reverse current : acc) ts
+      | otherwise = go depth (t : current) acc ts
+
+parseTerm :: Symtab -> Ctx -> [ RhsTok ] -> Elab Term
+parseTerm tab ctx toks = case toks of
+  [ t ] -> parseAtomTerm t
+  (w : o : rest)
+    | RkWord name <- rtKind w, RkSym "(" <- rtKind o, not (null rest)
+    , RkSym ")" <- rtKind (last rest) -> case Map.lookup name (stFamilies tab) of
+      Nothing -> fatal ("'" <> name <> "' is not a family")
+      Just fd -> do
+        args <- parseArgs tab ctx (length (fdParams fd)) (init rest)
+        pure (GCon (fdName fd) args)
+  _ -> fatal "not a grammar term"
+  where
+    parseAtomTerm t = case rtKind t of
+      RkMeta m -> pure (GVar (metaIndex ctx m))
+      RkWord w
+        | Just i <- Map.lookup w (cxParams ctx) -> pure (GVar i)
+        | Just hidden <- Map.lookup w (cxLocals ctx) -> pure (GCon hidden (paramArgs ctx))
+        | Just canonical <- Map.lookup w (stAliasToEntity tab) -> pure (GCon canonical [])
+        | Just _ <- Map.lookup w (stFamilies tab) -> fatal
+          ("family '" <> w <> "' requires arguments in a grammar term")
+        | otherwise -> fatal ("'" <> w <> "' is not a grammar term")
+      _        -> fatal "not a grammar term"
+
+collectMetas :: [ Atom ] -> [ Name ]
+collectMetas = nub . concatMap go
+  where
+    go (AtomTok t) = metaOf t
+    go (AtomApp t _ inner close) = metaOf t ++ concatMap metaOf inner ++ metaOf close
+    go (AtomBinder _ a) = go a
+
+    metaOf t = case rtKind t of
+      RkMeta m -> [ m ]
+      _        -> []
+
+-- Static checks -------------------------------------------------------------
+
+checkCapabilities :: Symtab -> Elab ()
+checkCapabilities tab = do
+  let caps = stCapabilities tab
+  forM_ (Map.elems (stEntityDecls tab)) $ \ed -> forM_ (edDeriving ed) $ \dc -> do
+    unless (Set.member (dcCap dc) caps) $ report ("unknown capability '" <> dcCap dc <> "'")
+    unless (null (dcPrems dc))
+      $ report
+        ("entity deriving clause cannot have 'if' premises (capability '" <> dcCap dc <> "')")
+  forM_ (Map.elems (stFamilies tab)) $ \fd -> do
+    let paramNames = Set.fromList (map pdName (fdParams fd))
+    forM_ (fdParams fd) $ \p -> forM_ (pdCaps p) $ \c -> unless (Set.member c caps)
+      $ report
+        ("unknown capability '" <> c <> "' in parameter constraint of '" <> fdName fd <> "'")
+    forM_ (fdDeriving fd) $ \dc -> do
+      unless (Set.member (dcCap dc) caps) $ report ("unknown capability '" <> dcCap dc <> "'")
+      forM_ (dcPrems dc) $ \( p, c ) -> do
+        unless (Set.member p paramNames)
+          $ report ("unknown parameter '" <> p <> "' in deriving clause of '" <> fdName fd <> "'")
+        unless (Set.member c caps) $ report ("unknown capability '" <> c <> "'")
+
+buildDeriveTable :: Symtab -> Elab DeriveTable
+buildDeriveTable tab = do
+  entityRules <- fmap concat $ forM (Map.toList (stEntityDecls tab)) $ \( canonical, ed )
+    -> forM (edDeriving ed) $ \dc -> pure (DeriveRule (dcCap dc) ( canonical, 0 ) [])
+  familyRules <- fmap concat $ forM (Map.toList (stFamilies tab)) $ \( name, fd )
+    -> forM (fdDeriving fd) $ \dc -> do
+      let params = Map.fromList (zip (map pdName (fdParams fd)) [ 0 :: Int .. ])
+      prems <- forM (dcPrems dc) $ \( p, c ) -> case Map.lookup p params of
+        Just i  -> pure ( i, c )
+        Nothing -> fatal ("unknown parameter '" <> p <> "' in deriving clause of '" <> name <> "'")
+      pure (DeriveRule (dcCap dc) ( name, length (fdParams fd) ) prems)
+  let rules = entityRules ++ familyRules
+      table
+        = Map.fromList [ ( ( drCap r, fst (drHead r), snd (drHead r) ), drPrems r ) | r <- rules ]
+  when (Map.size table /= length rules)
+    $ report "duplicate deriving clause for the same constructor and capability"
+  pure table
+
+-- | Reject recursive family calls whose argument grows, e.g.
+-- @w(X) ::= w(list(X))@.
+checkIncreasingRecursion :: Map Name CoreFamily -> [ ( Int, RawProd ) ] -> Elab ()
+checkIncreasingRecursion families numbered = do
+  let familyNames = Set.fromList (Map.keys families)
+      edges
+        = [ ( rpHead r, h, growing )
+          | ( _, r ) <- numbered
+          , Set.member (rpHead r) familyNames
+          , ( h, growing ) <- familyAppsIn (rpArity r) (cpRhs (rpProd r))
+          , Set.member h familyNames
+          ]
+      graph       = Map.fromListWith (++) [ ( f, [ ( h, g ) ] ) | ( f, h, g ) <- edges ]
+      vertices
+        = [ ( f, f, [ h | ( h, _ ) <- Map.findWithDefault [] f graph ] )
+          | f <- Set.toList familyNames
+          ]
+  forM_ (stronglyConnComp vertices) $ \scc -> do
+    let members  = Set.fromList (sccNodes scc)
+        internal
+          = [ ( f, h, g ) | ( f, h, g ) <- edges, Set.member f members, Set.member h members ]
+    when (any third internal)
+      $ report
+        ("recursive family call increases its argument: "
+         <> T.intercalate ", " [ f <> " -> " <> h | ( f, h, True ) <- internal ])
+
+familyAppsIn :: Int -> [ RhsElem ] -> [ ( Name, Bool ) ]
+familyAppsIn arity = concatMap fromElem
+  where
+    fromElem (RENonTerm _ term) = termApps term
+    fromElem _ = []
+
+    termApps (GVar _)      = []
+    termApps (GCon h args) = ( h, any argGrows args ) : concatMap termApps args
+
+    argGrows (GVar _) = False
+    argGrows arg      = containsParam arg
+
+    containsParam = any (< arity)
+
+third :: ( a, b, c ) -> c
+third ( _, _, c ) = c
+
+sccNodes :: SCC a -> [ a ]
+sccNodes (AcyclicSCC a) = [ a ]
+sccNodes (CyclicSCC as) = as
+
+-- Helpers -------------------------------------------------------------------
+
+constantTemplate :: Template -> Maybe Text
+constantTemplate (Template ps) = case [ n | TpRef n <- ps ] of
+  [] -> Just (T.concat [ t | TpLit t <- ps ])
+  _  -> Nothing
